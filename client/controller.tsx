@@ -1,0 +1,1124 @@
+import {
+  Fragment,
+  createContext,
+  isValidElement,
+  useCallback,
+  useContext,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactElement,
+  type ReactNode,
+  type Ref,
+} from "react";
+import { Platform, View } from "react-native";
+import * as jsxRuntimeNs from "react/jsx-runtime";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import {
+  applyAttachmentTagReplacement,
+  buildAttachmentMentionItems,
+  filterAttachmentMentionItems,
+  findActiveAtMention,
+  type AttachmentAutocompleteOption,
+} from "../shared/mentions";
+import {
+  WORKSPACE_FILE_DRAG_MIME,
+  buildAbsoluteFolderPath,
+  serializeFolderDragPayload,
+} from "../shared/paths";
+import {
+  getAttachlyIconUri,
+  getAttachedFolderPaths,
+  getFolderRegistryVersion,
+  getWorkspaceRoot,
+  isAttachedFolder,
+  registerAttachedFolder,
+  rememberWorkspaceRoot,
+  subscribeFolderRegistry,
+} from "./folder-registry";
+
+type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
+
+interface MutableJsxRuntime {
+  jsx: JsxFn;
+  jsxs: JsxFn;
+  [key: symbol]: unknown;
+}
+
+interface PatchedRuntimeState {
+  origJsx: JsxFn;
+  origJsxs: JsxFn;
+  wrappedJsx: JsxFn;
+  wrappedJsxs: JsxFn;
+  refCount: number;
+}
+
+interface ComposerTextSource {
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): string;
+}
+
+interface CursorStoreLike {
+  subscribe(listener: () => void): () => void;
+  getState(): number;
+}
+
+interface RecallLike {
+  isShowing(text: string): boolean;
+}
+
+interface InputSnapshot {
+  text: string;
+  selection: { start: number; end: number };
+}
+
+interface ComposerKeyPressEvent {
+  key: string;
+  hasModifier?: boolean;
+  preventDefault(): void;
+  input?: InputSnapshot;
+}
+
+interface ComposerAutocompleteHandle {
+  onKeyPress(event: ComposerKeyPressEvent): boolean;
+}
+
+interface MessageInputRefLike {
+  focus?: () => void;
+  getInputSnapshot?: () => InputSnapshot;
+  replaceText?: (text: string, selection?: { start: number; end: number }) => void;
+}
+
+interface PopoverOverride {
+  visible: boolean;
+  options: readonly AttachmentAutocompleteOption[];
+  selectedIndex: number;
+  onSelect: (option: { id: string }) => void;
+  status: { kind: "empty"; message: string } | null;
+}
+
+interface ExplorerContextValue {
+  serverId: string;
+  workspaceRoot: string;
+}
+
+interface FolderRowContextValue {
+  serverId: string;
+  workspaceId: string | null | undefined;
+  fullFolderPath: string;
+  testID: string | undefined;
+  onAddFolderToChat?: () => void;
+}
+
+interface FolderMenuContextValue {
+  anchorTestID: string;
+  addToChatTestID: string;
+  onAddFolderToChat: () => void;
+}
+
+interface WebDragEventLike {
+  dataTransfer?: {
+    effectAllowed: string;
+    setData(type: string, data: string): void;
+  } | null;
+}
+
+interface WebElementLike {
+  draggable: boolean;
+  parentElement: WebElementLike | null;
+  addEventListener(type: string, listener: (event: unknown) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: unknown) => void, capture?: boolean): void;
+  removeAttribute(name: string): void;
+  getAttribute(name: string): string | null;
+  closest(selector: string): WebElementLike | null;
+  querySelector(selector: string): WebElementLike | null;
+  querySelectorAll(selector: string): ArrayLike<WebElementLike>;
+}
+
+const PATCH_STATE_KEY = Symbol.for("attachly.jsxPatch.v1");
+const REFERENCE_ACTION_ORDER = ["copy-path", "copy-relative-path", "reveal", "download"] as const;
+const FALLBACK_MUTED_ICON_COLOR = "#8e8e93";
+
+function readComputedColor(el: WebElementLike | null, prop: "stroke" | "color"): string | null {
+  if (!el) return null;
+  const getCS = (globalThis as unknown as { getComputedStyle?: (node: WebElementLike) => Record<string, string> })
+    .getComputedStyle;
+  if (typeof getCS !== "function") return null;
+  const val = getCS(el)?.[prop];
+  if (!val || val === "none" || val === "transparent" || val === "rgba(0, 0, 0, 0)") return null;
+  return val;
+}
+
+/** Matches Paseo's live theme muted icon color synchronously before paint on web/desktop. */
+function MutedIcon({ name, size }: { name: string; size: number }) {
+  const hostRef = useRef<unknown>(null);
+  const [resolved, setResolved] = useState<{ color: string; muted: boolean }>({
+    color: FALLBACK_MUTED_ICON_COLOR,
+    muted: false,
+  });
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    const host = hostRef.current as WebElementLike | null;
+    if (!host) return;
+
+    // 1. Prefer the exact stroke of a sibling icon inside the same menu or composer chip tray.
+    const menu = host.closest('[role="menu"]');
+    if (menu) {
+      const svgs = menu.querySelectorAll("svg");
+      for (let i = 0; i < svgs.length; i += 1) {
+        const svg = svgs[i]!;
+        if (host.querySelector("svg") === svg) continue;
+        const stroke = svg.getAttribute("stroke") || readComputedColor(svg, "stroke");
+        if (stroke && stroke !== "currentColor" && stroke !== "none") {
+          setResolved((prev) => (prev.color === stroke && !prev.muted ? prev : { color: stroke, muted: false }));
+          return;
+        }
+      }
+    }
+
+    // 2. Fallback: inherit the surrounding row's label text color with muted opacity.
+    const row = host.closest('[role="menuitem"]') ?? host.parentElement?.parentElement ?? host.parentElement;
+    const textNode = row?.querySelector('[dir="auto"]') ?? row;
+    const textColor = readComputedColor(textNode, "color");
+    if (textColor) {
+      setResolved((prev) => (prev.color === textColor && prev.muted ? prev : { color: textColor, muted: true }));
+    }
+  }, []);
+
+  return (
+    <View ref={hostRef as Ref<View>} style={resolved.muted ? { opacity: 0.65 } : undefined}>
+      <Icon name={name} size={size} color={resolved.color} />
+    </View>
+  );
+}
+
+const AttachlyPopoverCtx = createContext<PopoverOverride | null>(null);
+const AttachlyExplorerCtx = createContext<ExplorerContextValue | null>(null);
+const AttachlyFolderRowCtx = createContext<FolderRowContextValue | null>(null);
+const AttachlyFolderMenuCtx = createContext<FolderMenuContextValue | null>(null);
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+function assignRef<T>(ref: Ref<T> | undefined, value: T): void {
+  if (!ref) return;
+  if (typeof ref === "function") {
+    ref(value);
+    return;
+  }
+  (ref as { current: T }).current = value;
+}
+
+function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
+  const candidates: MutableJsxRuntime[] = [];
+  let cur: unknown = jsxRuntimeNs;
+  for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth += 1) {
+    const obj = cur as MutableJsxRuntime & { default?: unknown };
+    if (typeof obj.jsx === "function" && typeof obj.jsxs === "function") {
+      candidates.push(obj);
+    }
+    if (obj.default && obj.default !== cur) {
+      cur = obj.default;
+    } else {
+      break;
+    }
+  }
+  // Patch the deepest real module.exports rather than an ESM interop wrapper.
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates[i]!;
+    const jsxDesc = Object.getOwnPropertyDescriptor(candidate, "jsx");
+    const jsxsDesc = Object.getOwnPropertyDescriptor(candidate, "jsxs");
+    if (
+      jsxDesc &&
+      jsxsDesc &&
+      (jsxDesc.writable || jsxDesc.configurable) &&
+      (jsxsDesc.writable || jsxsDesc.configurable)
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function isExplorerRowTestId(testID: unknown): testID is string {
+  return (
+    typeof testID === "string" &&
+    (testID.startsWith("file-explorer-row-") || testID.startsWith("file-filter-row-"))
+  );
+}
+
+function isComposerAutocompleteBindingProps(props: Record<string, unknown>): boolean {
+  const text = asRecord(props.text);
+  const cursor = asRecord(props.cursor);
+  const recall = asRecord(props.recall);
+  const configuration = asRecord(props.configuration);
+  return Boolean(
+    text &&
+      typeof text.subscribe === "function" &&
+      typeof text.getSnapshot === "function" &&
+      cursor &&
+      typeof cursor.subscribe === "function" &&
+      typeof cursor.getState === "function" &&
+      recall &&
+      typeof recall.isShowing === "function" &&
+      configuration &&
+      typeof configuration.setUserInput === "function" &&
+      "inputRef" in props &&
+      "anchorStyle" in props &&
+      typeof props.show === "boolean",
+  );
+}
+
+function isComposerAutocompleteProps(props: Record<string, unknown>): boolean {
+  return Boolean(
+    typeof props.visible === "boolean" &&
+      "anchorStyle" in props &&
+      Array.isArray(props.options) &&
+      typeof props.selectedIndex === "number" &&
+      typeof props.onSelect === "function" &&
+      "status" in props,
+  );
+}
+
+function isFileExplorerPaneContentProps(props: Record<string, unknown>): boolean {
+  return Boolean(
+    typeof props.serverId === "string" &&
+      typeof props.workspaceRoot === "string" &&
+      typeof props.filterStateKey === "string" &&
+      typeof props.renderTreeRow === "function" &&
+      typeof props.renderMatch === "function",
+  );
+}
+
+function isDirectoryTreeRowItemProps(props: Record<string, unknown>): boolean {
+  const entry = asRecord(props.entry);
+  return Boolean(
+    entry &&
+      entry.kind === "directory" &&
+      typeof entry.path === "string" &&
+      typeof props.onCopyPath === "function" &&
+      typeof props.onCopyRelativePath === "function" &&
+      typeof props.onEntryPress === "function",
+  );
+}
+
+function isExplorerRowTriggerProps(props: Record<string, unknown>): boolean {
+  return Boolean(
+    isExplorerRowTestId(props.testID) &&
+      typeof props.onContextMenu === "function" &&
+      typeof props.onPress === "function" &&
+      !props.testID.endsWith("-context-menu"),
+  );
+}
+
+function isExplorerContextMenuContentProps(props: Record<string, unknown>): boolean {
+  return Boolean(
+    isExplorerRowTestId(props.testID) &&
+      props.testID.endsWith("-context-menu") &&
+      "children" in props,
+  );
+}
+
+function isExplorerReferenceMenuItemProps(props: Record<string, unknown>): boolean {
+  if (
+    !isExplorerRowTestId(props.testID) ||
+    typeof props.onSelect !== "function" ||
+    !("leading" in props)
+  ) {
+    return false;
+  }
+  const testID = props.testID;
+  return REFERENCE_ACTION_ORDER.some((key) => testID.endsWith(`-${key}`));
+}
+
+function isCompactAttachmentsProps(props: Record<string, unknown>): boolean {
+  return Boolean(Array.isArray(props.entries) && "listPlacement" in props);
+}
+
+function isAttachmentLabelProps(props: Record<string, unknown>): boolean {
+  return Boolean(
+    "icon" in props &&
+      typeof props.title === "string" &&
+      typeof props.subtitle === "string" &&
+      !("onSelect" in props) &&
+      !("children" in props),
+  );
+}
+
+function isAttachlyLocalPluginTileProps(props: Record<string, unknown>): boolean {
+  if (props.name !== "Attachly" || props.icon) return false;
+  if (props.size !== undefined && props.size !== "lg" && props.size !== "md") return false;
+  for (const key of Object.keys(props)) {
+    if (key !== "name" && key !== "size" && key !== "icon" && key !== "key") return false;
+  }
+  return true;
+}
+
+/** Extracts `attachments` from the composer's MessageInput subtree without touching host internals. */
+function extractComposerAttachments(node: unknown, depth = 0): readonly unknown[] {
+  if (depth > 6 || !node) return [];
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = extractComposerAttachments(item, depth + 1);
+      if (found.length > 0) return found;
+    }
+    return [];
+  }
+  if (!isValidElement(node)) return [];
+  const props = asRecord(node.props);
+  if (!props) return [];
+  if (
+    Array.isArray(props.attachments) &&
+    "attachmentSlot" in props &&
+    "onKeyPress" in props &&
+    "cwd" in props
+  ) {
+    return props.attachments;
+  }
+  return extractComposerAttachments(props.children, depth + 1);
+}
+
+function findFolderMenuAnchorKey(children: unknown): string | null {
+  const keys = new Set<string>();
+  const visit = (node: unknown) => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (isValidElement(node) && typeof node.key === "string") {
+      // React prefixes fragment keys with `.$` only inside Children.toArray; direct JSX keys are plain.
+      keys.add(node.key);
+    }
+  };
+  visit(children);
+  if (keys.has("add-to-chat")) {
+    return null;
+  }
+  let anchor: string | null = null;
+  for (const candidate of REFERENCE_ACTION_ORDER) {
+    if (keys.has(candidate)) {
+      anchor = candidate;
+    }
+  }
+  return anchor;
+}
+
+function clearDescendantNonDraggable(root: WebElementLike): void {
+  const blocked = root.querySelectorAll('[draggable="false"]');
+  for (let i = 0; i < blocked.length; i += 1) {
+    blocked[i]?.removeAttribute("draggable");
+  }
+}
+
+function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
+  const renderOrig = (type: unknown, props: Record<string, unknown>, key?: unknown) =>
+    Array.isArray(props.children) ? origJsxs(type, props, key) : origJsx(type, props, key);
+  function AttachlyAutocompleteBinding(rawProps: Record<string, unknown>) {
+    const {
+      __attachlyOrigType: OrigType,
+      ref: outerRef,
+      ...rest
+    } = rawProps as {
+      __attachlyOrigType: unknown;
+      ref?: Ref<ComposerAutocompleteHandle | null>;
+      text: ComposerTextSource;
+      cursor: CursorStoreLike;
+      recall: RecallLike;
+      configuration: { setUserInput: (next: string) => void };
+      inputRef: { current: MessageInputRefLike | null };
+      show: boolean;
+      children?: ReactNode;
+      [key: string]: unknown;
+    };
+
+    const { text, cursor, recall, configuration, inputRef, show, children } = rest;
+    const innerRef = useRef<ComposerAutocompleteHandle | null>(null);
+
+    const userInput = useSyncExternalStore(text.subscribe, text.getSnapshot, text.getSnapshot);
+    const cursorIndex = useSyncExternalStore(cursor.subscribe, cursor.getState, cursor.getState);
+    const folderVersion = useSyncExternalStore(
+      subscribeFolderRegistry,
+      getFolderRegistryVersion,
+      getFolderRegistryVersion,
+    );
+
+    const clampedCursor = Math.min(cursorIndex, userInput.length);
+    const isShown = show && !recall.isShowing(userInput);
+    const activeMention = useMemo(
+      () => (isShown ? findActiveAtMention(userInput, clampedCursor) : null),
+      [clampedCursor, isShown, userInput],
+    );
+
+    const rawAttachments = extractComposerAttachments(children);
+    const mentionItems = useMemo(
+      () => buildAttachmentMentionItems(rawAttachments, getAttachedFolderPaths()),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [rawAttachments, folderVersion],
+    );
+
+    const options = useMemo(
+      () => (activeMention ? filterAttachmentMentionItems(mentionItems, activeMention.query) : []),
+      [activeMention, mentionItems],
+    );
+
+    const mentionKey = activeMention ? `${activeMention.start}:${activeMention.query}` : null;
+    const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+    const [choice, setChoice] = useState<{ index: number; key: string } | null>(null);
+
+    useEffect(() => {
+      if (dismissedKey !== null && dismissedKey !== mentionKey) {
+        setDismissedKey(null);
+      }
+    }, [dismissedKey, mentionKey]);
+
+    useEffect(() => {
+      setChoice(null);
+    }, [mentionKey, options.length]);
+
+    const isDismissed = mentionKey !== null && dismissedKey === mentionKey;
+    const shouldShowEmpty =
+      activeMention !== null &&
+      !isDismissed &&
+      options.length === 0 &&
+      (mentionItems.length > 0 || activeMention.query.length === 0);
+    const ourVisible = activeMention !== null && !isDismissed && (options.length > 0 || shouldShowEmpty);
+
+    const selectedIndex =
+      options.length === 0
+        ? -1
+        : choice && choice.key === mentionKey && choice.index >= 0 && choice.index < options.length
+          ? choice.index
+          : options.length - 1;
+
+    const status = shouldShowEmpty
+      ? {
+          kind: "empty" as const,
+          message:
+            mentionItems.length === 0 ? "No files attached yet" : "No matching attached file",
+        }
+      : null;
+
+    // Mask `@` text to empty string for Paseo's native hook so directory autocomplete never runs,
+    // while leaving `/` slash commands completely untouched.
+    const maskedText = useMemo<ComposerTextSource>(
+      () => ({
+        subscribe(listener) {
+          const stopText = text.subscribe(listener);
+          const stopCursor = cursor.subscribe(listener);
+          return () => {
+            stopText();
+            stopCursor();
+          };
+        },
+        getSnapshot() {
+          const raw = text.getSnapshot();
+          const pos = Math.min(cursor.getState(), raw.length);
+          if (findActiveAtMention(raw, pos) !== null) {
+            return "";
+          }
+          return raw;
+        },
+      }),
+      [cursor, text],
+    );
+
+    const applySelection = useCallback(
+      (optionId: string, snapshot?: InputSnapshot) => {
+        const picked = options.find((item) => item.id === optionId);
+        if (!picked) return;
+        const live =
+          snapshot ??
+          inputRef?.current?.getInputSnapshot?.() ?? {
+            text: userInput,
+            selection: { start: clampedCursor, end: clampedCursor },
+          };
+        const liveMention = findActiveAtMention(live.text, live.selection.start) ?? activeMention;
+        if (!liveMention) return;
+
+        const replaced = applyAttachmentTagReplacement({
+          text: live.text,
+          mention: liveMention,
+          insertToken: picked.insertToken,
+        });
+        if (typeof inputRef?.current?.replaceText === "function") {
+          inputRef.current.replaceText(replaced.text, {
+            start: replaced.cursor,
+            end: replaced.cursor,
+          });
+        } else {
+          configuration.setUserInput(replaced.text);
+        }
+        inputRef?.current?.focus?.();
+      },
+      [activeMention, clampedCursor, configuration, inputRef, options, userInput],
+    );
+
+    const handleSelect = useCallback(
+      (option: { id: string }) => {
+        applySelection(option.id);
+      },
+      [applySelection],
+    );
+
+    const handleKeyPress = useCallback(
+      (event: ComposerKeyPressEvent): boolean => {
+        if (ourVisible) {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            if (mentionKey !== null) setDismissedKey(mentionKey);
+            return true;
+          }
+          if (options.length > 0) {
+            if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+              event.preventDefault();
+              const delta = event.key === "ArrowUp" ? -1 : 1;
+              const nextIndex = (selectedIndex + delta + options.length) % options.length;
+              if (mentionKey !== null) {
+                setChoice({ index: nextIndex, key: mentionKey });
+              }
+              return true;
+            }
+            if ((event.key === "Enter" || event.key === "Tab") && !event.hasModifier) {
+              const picked = options[selectedIndex];
+              if (picked) {
+                event.preventDefault();
+                applySelection(picked.id, event.input);
+                return true;
+              }
+            }
+          }
+        }
+        return innerRef.current?.onKeyPress(event) ?? false;
+      },
+      [applySelection, mentionKey, options, ourVisible, selectedIndex],
+    );
+
+    useImperativeHandle(
+      outerRef,
+      () => ({
+        onKeyPress: handleKeyPress,
+      }),
+      [handleKeyPress],
+    );
+
+    const popoverOverride = useMemo<PopoverOverride | null>(() => {
+      if (activeMention === null) return null;
+      return {
+        visible: ourVisible,
+        options,
+        selectedIndex,
+        onSelect: handleSelect,
+        status,
+      };
+    }, [activeMention, handleSelect, options, ourVisible, selectedIndex, status]);
+
+    const innerEl = renderOrig(OrigType, {
+      ...rest,
+      ref: innerRef,
+      text: maskedText,
+    });
+
+    return origJsx(AttachlyPopoverCtx.Provider, {
+      value: popoverOverride,
+      children: innerEl,
+    });
+  }
+
+  function AttachlyPopoverBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const override = useContext(AttachlyPopoverCtx);
+    if (override !== null) {
+      return origJsx(OrigType, {
+        ...rest,
+        visible: override.visible,
+        options: override.options,
+        selectedIndex: override.selectedIndex,
+        onSelect: override.onSelect,
+        status: override.status,
+      });
+    }
+    // Safety net for tabs mounted prior to plugin load that haven't remounted ComposerAutocompleteBinding yet.
+    const opts = Array.isArray(rest.options) ? rest.options : [];
+    const looksLikeNativeFileMenu =
+      rest.visible === true &&
+      opts.length > 0 &&
+      opts.every((item) => {
+        const icon = asRecord(item)?.icon;
+        return icon === "file" || icon === "directory";
+      });
+    if (looksLikeNativeFileMenu) {
+      return origJsx(OrigType, { ...rest, visible: false, options: [] });
+    }
+    return origJsx(OrigType, rest);
+  }
+
+  function AttachlyExplorerBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      serverId: string;
+      workspaceRoot: string;
+      [key: string]: unknown;
+    };
+    const ctxValue = useMemo<ExplorerContextValue>(
+      () => ({ serverId: rest.serverId, workspaceRoot: rest.workspaceRoot }),
+      [rest.serverId, rest.workspaceRoot],
+    );
+    return origJsx(AttachlyExplorerCtx.Provider, {
+      value: ctxValue,
+      children: origJsx(OrigType, rest),
+    });
+  }
+
+  function AttachlyFolderRowBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      serverId: string;
+      workspaceId?: string | null;
+      entry: { kind: "directory"; path: string; name: string };
+      onAddToChat?: (path: string) => void;
+      testID?: string;
+      [key: string]: unknown;
+    };
+
+    const explorerCtx = useContext(AttachlyExplorerCtx);
+    const workspaceRoot =
+      explorerCtx?.workspaceRoot ?? getWorkspaceRoot(rest.serverId, rest.workspaceId) ?? "";
+
+    useEffect(() => {
+      if (workspaceRoot && rest.workspaceId) {
+        rememberWorkspaceRoot(rest.serverId, rest.workspaceId, workspaceRoot);
+      }
+    }, [rest.serverId, rest.workspaceId, workspaceRoot]);
+
+    const fullFolderPath = useMemo(
+      () => buildAbsoluteFolderPath(workspaceRoot, rest.entry.path),
+      [rest.entry.path, workspaceRoot],
+    );
+
+    const onAddToChat = rest.onAddToChat;
+    const onAddFolderToChat = useMemo(() => {
+      if (typeof onAddToChat !== "function") return undefined;
+      return () => {
+        registerAttachedFolder(fullFolderPath);
+        onAddToChat(fullFolderPath);
+      };
+    }, [fullFolderPath, onAddToChat]);
+
+    const folderRowValue = useMemo<FolderRowContextValue>(
+      () => ({
+        serverId: rest.serverId,
+        workspaceId: rest.workspaceId,
+        fullFolderPath,
+        testID: rest.testID,
+        onAddFolderToChat,
+      }),
+      [fullFolderPath, onAddFolderToChat, rest.serverId, rest.testID, rest.workspaceId],
+    );
+
+    return origJsx(AttachlyFolderRowCtx.Provider, {
+      value: folderRowValue,
+      children: origJsx(OrigType, rest),
+    });
+  }
+
+  function AttachlyFolderDragTrigger(rawProps: Record<string, unknown>) {
+    const {
+      __attachlyOrigType: OrigType,
+      triggerRef: existingTriggerRef,
+      ...rest
+    } = rawProps as {
+      __attachlyOrigType: unknown;
+      triggerRef?: Ref<unknown>;
+      testID?: string;
+      [key: string]: unknown;
+    };
+
+    const folderRow = useContext(AttachlyFolderRowCtx);
+    const [element, setElement] = useState<WebElementLike | null>(null);
+    const canDrag =
+      Platform.OS === "web" &&
+      Boolean(
+        folderRow &&
+          folderRow.testID === rest.testID &&
+          folderRow.serverId &&
+          folderRow.workspaceId &&
+          folderRow.fullFolderPath,
+      );
+
+    const mergedRef = useCallback(
+      (node: unknown) => {
+        assignRef(existingTriggerRef, node);
+        if (Platform.OS === "web") {
+          setElement((node as WebElementLike | null) ?? null);
+        }
+      },
+      [existingTriggerRef],
+    );
+
+    useEffect(() => {
+      if (!canDrag || !element || !folderRow || !folderRow.workspaceId) {
+        return;
+      }
+      const { serverId, workspaceId, fullFolderPath } = folderRow;
+      element.draggable = true;
+      clearDescendantNonDraggable(element);
+
+      // Native useWorkspaceFileDragSource sets draggable=false on the inner entryInfo View for
+      // directories; clear it on pointerdown right before the browser starts drag detection.
+      const handlePointerDown = () => {
+        element.draggable = true;
+        clearDescendantNonDraggable(element);
+      };
+      const handleDragStart = (rawEvent: unknown) => {
+        const event = rawEvent as WebDragEventLike;
+        if (!event?.dataTransfer) return;
+        registerAttachedFolder(fullFolderPath);
+        event.dataTransfer.effectAllowed = "copy";
+        event.dataTransfer.setData(
+          WORKSPACE_FILE_DRAG_MIME,
+          serializeFolderDragPayload({ serverId, workspaceId, folderPath: fullFolderPath }),
+        );
+      };
+
+      element.addEventListener("pointerdown", handlePointerDown, true);
+      element.addEventListener("dragstart", handleDragStart);
+      return () => {
+        element.draggable = false;
+        element.removeEventListener("pointerdown", handlePointerDown, true);
+        element.removeEventListener("dragstart", handleDragStart);
+      };
+    }, [canDrag, element, folderRow]);
+
+    if (!canDrag) {
+      return origJsx(OrigType, { ...rest, ...(existingTriggerRef ? { triggerRef: existingTriggerRef } : {}) });
+    }
+    return origJsx(OrigType, { ...rest, triggerRef: mergedRef });
+  }
+
+  function AttachlyFolderMenuBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, children, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      testID?: string;
+      children?: ReactNode;
+      [key: string]: unknown;
+    };
+
+    const folderRow = useContext(AttachlyFolderRowCtx);
+    const anchorKey = useMemo(() => {
+      if (
+        !folderRow ||
+        !folderRow.onAddFolderToChat ||
+        !folderRow.testID ||
+        rest.testID !== `${folderRow.testID}-context-menu`
+      ) {
+        return null;
+      }
+      return findFolderMenuAnchorKey(children);
+    }, [children, folderRow, rest.testID]);
+
+    const menuCtx = useMemo<FolderMenuContextValue | null>(() => {
+      if (!anchorKey || !folderRow?.testID || !folderRow.onAddFolderToChat) {
+        return null;
+      }
+      return {
+        anchorTestID: `${folderRow.testID}-${anchorKey}`,
+        addToChatTestID: `${folderRow.testID}-add-to-chat`,
+        onAddFolderToChat: folderRow.onAddFolderToChat,
+      };
+    }, [anchorKey, folderRow]);
+
+    if (!menuCtx) {
+      return origJsx(OrigType, { ...rest, children });
+    }
+
+    // Wrap children INSIDE ContextMenuContent so the provider travels through MenuSurface's Portal.
+    const wrappedChildren = origJsx(AttachlyFolderMenuCtx.Provider, {
+      value: menuCtx,
+      children,
+    });
+    return origJsx(OrigType, { ...rest, children: wrappedChildren });
+  }
+
+  function AttachlyFolderMenuItemBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      testID?: string;
+      [key: string]: unknown;
+    };
+    const menuCtx = useContext(AttachlyFolderMenuCtx);
+    if (!menuCtx || rest.testID !== menuCtx.anchorTestID) {
+      return origJsx(OrigType, rest);
+    }
+
+    const leading = origJsx(MutedIcon, { name: "MessageSquarePlus", size: 14 });
+
+    return origJsxs(Fragment, {
+      children: [
+        // Null ctx stops the anchor's inner MenuItem (same testID) from injecting a second copy.
+        origJsx(
+          AttachlyFolderMenuCtx.Provider,
+          { value: null, children: renderOrig(OrigType, rest) },
+          "attachly-anchor",
+        ),
+        origJsx(
+          OrigType,
+          {
+            leading,
+            onSelect: menuCtx.onAddFolderToChat,
+            testID: menuCtx.addToChatTestID,
+            children: "Add to chat",
+          },
+          "attachly-add-to-chat",
+        ),
+      ],
+    });
+  }
+
+  function AttachlyCompactAttachmentsBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, entries, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      entries: readonly Record<string, unknown>[];
+      [key: string]: unknown;
+    };
+    const folderVersion = useSyncExternalStore(
+      subscribeFolderRegistry,
+      getFolderRegistryVersion,
+      getFolderRegistryVersion,
+    );
+
+    const enhancedEntries = useMemo(() => {
+      if (!Array.isArray(entries) || entries.length === 0 || folderVersion < 0) return entries;
+      let changed = false;
+      const next = entries.map((entry) => {
+        if (
+          !entry ||
+          entry.testID !== "composer-workspace-file-attachment-pill" ||
+          typeof entry.detail !== "string" ||
+          !isAttachedFolder(entry.detail)
+        ) {
+          return entry;
+        }
+        changed = true;
+        return {
+          ...entry,
+          type: "Folder",
+          kind: { type: "file", fileType: "Folder" },
+          lead: {
+            type: "icon",
+            icon: origJsx(MutedIcon, { name: "Folder", size: 14 }),
+          },
+        };
+      });
+      return changed ? next : entries;
+    }, [entries, folderVersion]);
+
+    return renderOrig(OrigType, { ...rest, entries: enhancedEntries });
+  }
+
+  function AttachlyAttachmentLabelBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, subtitle, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      subtitle: string;
+      icon: unknown;
+      title: string;
+      [key: string]: unknown;
+    };
+    const folderVersion = useSyncExternalStore(
+      subscribeFolderRegistry,
+      getFolderRegistryVersion,
+      getFolderRegistryVersion,
+    );
+    if (!isAttachedFolder(subtitle) || folderVersion < 0) {
+      return origJsx(OrigType, { ...rest, subtitle });
+    }
+    const folderIcon = origJsx(MutedIcon, { name: "Folder", size: 14 });
+    return origJsx(OrigType, { ...rest, subtitle, icon: folderIcon });
+  }
+
+  function AttachlyPluginTileBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const iconUri = useSyncExternalStore(
+      subscribeFolderRegistry,
+      getAttachlyIconUri,
+      getAttachlyIconUri,
+    );
+    return origJsx(OrigType, iconUri ? { ...rest, icon: iconUri } : rest);
+  }
+
+  const ownWrappers = new Set<unknown>([
+    AttachlyAutocompleteBinding,
+    AttachlyPopoverBridge,
+    AttachlyExplorerBridge,
+    AttachlyFolderRowBridge,
+    AttachlyFolderDragTrigger,
+    AttachlyFolderMenuBridge,
+    AttachlyFolderMenuItemBridge,
+    AttachlyCompactAttachmentsBridge,
+    AttachlyAttachmentLabelBridge,
+    AttachlyPluginTileBridge,
+    MutedIcon,
+  ]);
+
+  return {
+    AttachlyAutocompleteBinding,
+    AttachlyPopoverBridge,
+    AttachlyExplorerBridge,
+    AttachlyFolderRowBridge,
+    AttachlyFolderDragTrigger,
+    AttachlyFolderMenuBridge,
+    AttachlyFolderMenuItemBridge,
+    AttachlyCompactAttachmentsBridge,
+    AttachlyAttachmentLabelBridge,
+    AttachlyPluginTileBridge,
+    ownWrappers,
+  };
+}
+
+export function installAttachlyController(): () => void {
+  const runtime = resolveMutableJsxRuntime();
+  if (!runtime) return () => {};
+
+  let state = runtime[PATCH_STATE_KEY] as PatchedRuntimeState | undefined;
+  if (!state) {
+    const origJsx = runtime.jsx;
+    const origJsxs = runtime.jsxs;
+
+    const nextState: PatchedRuntimeState = {
+      origJsx,
+      origJsxs,
+      wrappedJsx: origJsx,
+      wrappedJsxs: origJsxs,
+      refCount: 0,
+    };
+
+    const wrappers = createWrappers(origJsx, origJsxs);
+
+    const wrapCall = (orig: JsxFn): JsxFn =>
+      function attachlyJsx(type: unknown, props: Record<string, unknown>, key?: unknown): unknown {
+        if (
+          nextState.refCount > 0 &&
+          typeof type === "function" &&
+          props &&
+          typeof props === "object" &&
+          !wrappers.ownWrappers.has(type)
+        ) {
+          const resolvedKey = key !== undefined ? key : props.key;
+
+          if (isComposerAutocompleteBindingProps(props)) {
+            return origJsx(
+              wrappers.AttachlyAutocompleteBinding,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isComposerAutocompleteProps(props)) {
+            return origJsx(
+              wrappers.AttachlyPopoverBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isFileExplorerPaneContentProps(props)) {
+            return origJsx(
+              wrappers.AttachlyExplorerBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isDirectoryTreeRowItemProps(props)) {
+            return origJsx(
+              wrappers.AttachlyFolderRowBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isExplorerRowTriggerProps(props)) {
+            return origJsx(
+              wrappers.AttachlyFolderDragTrigger,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isExplorerContextMenuContentProps(props)) {
+            return origJsx(
+              wrappers.AttachlyFolderMenuBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isExplorerReferenceMenuItemProps(props)) {
+            return origJsx(
+              wrappers.AttachlyFolderMenuItemBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isCompactAttachmentsProps(props)) {
+            return origJsx(
+              wrappers.AttachlyCompactAttachmentsBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isAttachmentLabelProps(props)) {
+            return origJsx(
+              wrappers.AttachlyAttachmentLabelBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isAttachlyLocalPluginTileProps(props)) {
+            return origJsx(
+              wrappers.AttachlyPluginTileBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+        }
+        return orig(type, props, key);
+      };
+
+    nextState.wrappedJsx = wrapCall(origJsx);
+    nextState.wrappedJsxs = wrapCall(origJsxs);
+
+    try {
+      runtime.jsx = nextState.wrappedJsx;
+      runtime.jsxs = nextState.wrappedJsxs;
+      runtime[PATCH_STATE_KEY] = nextState;
+      state = nextState;
+    } catch {
+      runtime.jsx = origJsx;
+      runtime.jsxs = origJsxs;
+      return () => {};
+    }
+  }
+
+  state.refCount += 1;
+  return () => {
+    state!.refCount = Math.max(0, state!.refCount - 1);
+    if (state!.refCount === 0 && runtime[PATCH_STATE_KEY] === state) {
+      if (runtime.jsx === state!.wrappedJsx) {
+        runtime.jsx = state!.origJsx;
+      }
+      if (runtime.jsxs === state!.wrappedJsxs) {
+        runtime.jsxs = state!.origJsxs;
+      }
+      delete runtime[PATCH_STATE_KEY];
+    }
+  };
+}
