@@ -11,6 +11,20 @@ export interface MatchRange {
 
 export type AttachmentAutocompleteIcon = "file" | "directory" | "plugin";
 
+export type PillTone = "file" | "directory" | "quote" | "plugin";
+
+export type MessageQuoteSource = "assistant" | "user" | "message";
+
+export interface MessageQuoteAgentAttachment {
+  kind: "agent_attachment";
+  attachment: {
+    type: "text";
+    mimeType: "text/plain";
+    title: string;
+    text: string;
+  };
+}
+
 export interface AttachmentMentionItem {
   id: string;
   index: number;
@@ -18,6 +32,7 @@ export interface AttachmentMentionItem {
   detail: string;
   tag?: string;
   icon: AttachmentAutocompleteIcon;
+  tone: PillTone;
   insertToken: string;
   searchFields: readonly string[];
 }
@@ -32,8 +47,35 @@ export interface AttachmentAutocompleteOption {
   insertToken: string;
 }
 
+export interface PillDescriptor {
+  rawToken: string;
+  displayLabel: string;
+  tone: PillTone;
+}
+
+export interface PillRange {
+  start: number;
+  end: number;
+  rawToken: string;
+  displayLabel: string;
+  tone: PillTone;
+}
+
+export type TextSegment =
+  | { kind: "text"; text: string; start: number; end: number }
+  | {
+      kind: "pill";
+      start: number;
+      end: number;
+      rawToken: string;
+      displayLabel: string;
+      tone: PillTone;
+    };
+
 const INVALID_SLASH_QUERY_CHARS = /[/\s\n\r\t"']/;
 const INVALID_MENTION_QUERY_CHARS = /[\s\n\r\t"'<>]/;
+const QUOTED_MESSAGE_PREFIX_RE = /^Quoted from (assistant message|user message|conversation):\n([\s\S]+)$/;
+const MAX_QUOTE_TITLE_LENGTH = 36;
 
 /** Mirrors Paseo's slash-command detector so `/` menus keep full priority over `@`. */
 export function hasActiveSlashCommand(text: string, cursorIndex: number): boolean {
@@ -117,6 +159,76 @@ export function formatAtTag(raw: string): string {
   return `@${trimmed}`;
 }
 
+export function stripQuotesFromAtToken(rawToken: string): string {
+  if (rawToken.startsWith('@"') && rawToken.endsWith('"') && rawToken.length >= 3) {
+    return `@${rawToken.slice(2, -1).replace(/\\"/g, '"')}`;
+  }
+  return rawToken;
+}
+
+export function buildMessageQuoteTitle(rawText: string): string {
+  const normalized = rawText.replace(/\s+/g, " ").replace(/"/g, "'").trim();
+  if (!normalized) return "Selected text";
+  if (normalized.length <= MAX_QUOTE_TITLE_LENGTH) return normalized;
+  const sliced = normalized.slice(0, MAX_QUOTE_TITLE_LENGTH - 1);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(MAX_QUOTE_TITLE_LENGTH * 0.55) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.trimEnd()}…`;
+}
+
+export function formatQuoteSubtitle(source: MessageQuoteSource): string {
+  if (source === "assistant") return "Assistant quote";
+  if (source === "user") return "User quote";
+  return "Quote";
+}
+
+export function parseMessageQuoteText(text: string): { source: MessageQuoteSource; body: string } | null {
+  const match = QUOTED_MESSAGE_PREFIX_RE.exec(text);
+  if (!match) return null;
+  const label = match[1];
+  const body = match[2] ?? "";
+  const source: MessageQuoteSource =
+    label === "assistant message" ? "assistant" : label === "user message" ? "user" : "message";
+  return { source, body };
+}
+
+export function buildMessageQuoteAttachment(input: {
+  text: string;
+  source: MessageQuoteSource;
+}): MessageQuoteAgentAttachment | null {
+  const cleaned = input.text.trim();
+  if (!cleaned) return null;
+  const header =
+    input.source === "assistant"
+      ? "Quoted from assistant message:"
+      : input.source === "user"
+        ? "Quoted from user message:"
+        : "Quoted from conversation:";
+  return {
+    kind: "agent_attachment",
+    attachment: {
+      type: "text",
+      mimeType: "text/plain",
+      title: buildMessageQuoteTitle(cleaned),
+      text: `${header}\n${cleaned}`,
+    },
+  };
+}
+
+export function appendMessageQuoteAttachment<T>(
+  current: readonly T[],
+  next: MessageQuoteAgentAttachment,
+): T[] {
+  const duplicate = current.some((candidate) => {
+    const rec = asRecord(candidate);
+    if (!rec || rec.kind !== "agent_attachment") return false;
+    const wire = asRecord(rec.attachment);
+    return wire?.type === "text" && wire.text === next.attachment.text;
+  });
+  if (duplicate) return current as T[];
+  return [...current, next as unknown as T];
+}
+
 interface RawAttachmentEntry {
   id: string;
   index: number;
@@ -125,7 +237,112 @@ interface RawAttachmentEntry {
   disambiguationPath?: string;
   tag?: string;
   icon: AttachmentAutocompleteIcon;
+  tone: PillTone;
   searchFields: string[];
+}
+
+function describeWireAgentAttachment(
+  wire: Record<string, unknown>,
+  num: number,
+  imageCounter: { count: number },
+  folderPaths: ReadonlySet<string>,
+): RawAttachmentEntry {
+  const wireType = stringOrEmpty(wire.type);
+  if (wireType === "uploaded_file") {
+    const fileName = stringOrEmpty(wire.fileName) || `File ${num}`;
+    const isImg = wire.role === "image";
+    if (isImg) imageCounter.count += 1;
+    return {
+      id: `restored-file:${stringOrEmpty(wire.id) || num}`,
+      index: num,
+      label: fileName,
+      detail: `#${num} · ${isImg ? "Image" : "File"}`,
+      tag: extensionBadge(fileName) ?? (isImg ? "Image" : "File"),
+      icon: "file",
+      tone: "file",
+      searchFields: [fileName, stringOrEmpty(wire.path), `#${num}`, String(num)],
+    };
+  }
+  if (wireType === "text") {
+    const text = stringOrEmpty(wire.text);
+    const quote = parseMessageQuoteText(text);
+    if (quote) {
+      const title = stringOrEmpty(wire.title) || buildMessageQuoteTitle(quote.body);
+      const subtitle = formatQuoteSubtitle(quote.source);
+      return {
+        id: `quote:${num}:${title}`,
+        index: num,
+        label: title,
+        detail: `#${num} · ${subtitle}`,
+        tag: "Quote",
+        icon: "file",
+        tone: "quote",
+        searchFields: [title, quote.body.slice(0, 160), "quote", subtitle, quote.source, `#${num}`, String(num)],
+      };
+    }
+
+    const wsMatch = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/.exec(text);
+    const wsPath = wsMatch?.[1];
+    const lineSuffix = wsMatch?.[2] && wsMatch?.[3] ? `:${wsMatch[2]}-${wsMatch[3]}` : "";
+    const baseTitle = stringOrEmpty(wire.title) || (wsPath ? baseNameOf(wsPath) : `Text ${num}`);
+    const label =
+      wsPath && lineSuffix && !baseTitle.endsWith(lineSuffix) ? `${baseTitle}${lineSuffix}` : baseTitle;
+    const isFolder = Boolean(wsPath && (folderPaths.has(wsPath) || wsPath.endsWith("/")));
+    return {
+      id: `restored-text:${num}`,
+      index: num,
+      label,
+      detail: `#${num} · ${wsPath ? `${wsPath}${lineSuffix}` : "Text attachment"}`,
+      disambiguationPath: wsPath ? `${wsPath}${lineSuffix}` : undefined,
+      tag: isFolder ? "Folder" : (extensionBadge(baseTitle) ?? "Text"),
+      icon: isFolder ? "directory" : "file",
+      tone: isFolder ? "directory" : "file",
+      searchFields: [label, wsPath ?? "", isFolder ? "folder directory" : "file", `#${num}`, String(num)],
+    };
+  }
+  if (
+    wireType === "forge_issue" ||
+    wireType === "github_issue" ||
+    wireType === "forge_change_request" ||
+    wireType === "github_pr"
+  ) {
+    const title = stringOrEmpty(wire.title) || `Item ${num}`;
+    const number = typeof wire.number === "number" ? `#${wire.number}` : "";
+    return {
+      id: `wire-forge:${wireType}:${number || num}`,
+      index: num,
+      label: number ? `${number} ${title}` : title,
+      detail: `#${num} · ${wireType.includes("issue") ? "Issue" : "PR"}`,
+      tag: number || "Forge",
+      icon: "file",
+      tone: "file",
+      searchFields: [title, number, `#${num}`, String(num)],
+    };
+  }
+  if (wireType === "review") {
+    const comments = Array.isArray(wire.comments) ? wire.comments.length : 0;
+    return {
+      id: `wire-review:${num}`,
+      index: num,
+      label: comments > 0 ? `Review (${comments})` : "Review",
+      detail: `#${num} · Review comments`,
+      tag: "Review",
+      icon: "file",
+      tone: "file",
+      searchFields: ["review", `#${num}`, String(num)],
+    };
+  }
+  const title = stringOrEmpty(wire.title) || `Attachment ${num}`;
+  return {
+    id: `restored:${wireType || "item"}:${num}`,
+    index: num,
+    label: title,
+    detail: `#${num} · Attachment`,
+    tag: "Attachment",
+    icon: "file",
+    tone: "file",
+    searchFields: [title, `#${num}`, String(num)],
+  };
 }
 
 function describeAttachment(
@@ -153,6 +370,7 @@ function describeAttachment(
       detail: `#${num} · Image`,
       tag: (fileName ? extensionBadge(fileName) : undefined) || subtype || "Image",
       icon: "file",
+      tone: "file",
       searchFields: [label, `image ${imageCounter.count}`, `#${num}`, String(num), mime],
     };
   }
@@ -170,6 +388,7 @@ function describeAttachment(
       disambiguationPath: path || undefined,
       tag: extensionBadge(fileName) ?? "File",
       icon: "file",
+      tone: "file",
       searchFields: [fileName, path, mime, `#${num}`, String(num)],
     };
   }
@@ -192,6 +411,7 @@ function describeAttachment(
       disambiguationPath: `${path}${lineSuffix}`,
       tag: isFolder ? "Folder" : (extensionBadge(path) ?? "File"),
       icon: isFolder ? "directory" : "file",
+      tone: isFolder ? "directory" : "file",
       searchFields: [label, path, isFolder ? "folder directory" : "file", `#${num}`, String(num)],
     };
   }
@@ -209,54 +429,15 @@ function describeAttachment(
       detail: `#${num} · ${subtitle || identifier || sourceTitle}`,
       tag: sourceTitle,
       icon: "plugin",
+      tone: "plugin",
       searchFields: [title, identifier, subtitle, sourceTitle, `#${num}`, String(num)],
     };
   }
 
   if (kind === "agent_attachment") {
     const wire = asRecord(rec.attachment);
-    const wireType = stringOrEmpty(wire?.type);
-    if (wireType === "uploaded_file") {
-      const fileName = stringOrEmpty(wire?.fileName) || `File ${num}`;
-      const isImg = wire?.role === "image";
-      if (isImg) imageCounter.count += 1;
-      return {
-        id: `restored-file:${stringOrEmpty(wire?.id) || num}`,
-        index: num,
-        label: fileName,
-        detail: `#${num} · ${isImg ? "Image" : "File"}`,
-        tag: extensionBadge(fileName) ?? (isImg ? "Image" : "File"),
-        icon: "file",
-        searchFields: [fileName, stringOrEmpty(wire?.path), `#${num}`, String(num)],
-      };
-    }
-    if (wireType === "text") {
-      const text = stringOrEmpty(wire?.text);
-      const wsMatch = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/.exec(text);
-      const wsPath = wsMatch?.[1];
-      const title = stringOrEmpty(wire?.title) || (wsPath ? baseNameOf(wsPath) : `Text ${num}`);
-      const isFolder = Boolean(wsPath && folderPaths.has(wsPath));
-      return {
-        id: `restored-text:${num}`,
-        index: num,
-        label: title,
-        detail: `#${num} · ${wsPath || "Text attachment"}`,
-        disambiguationPath: wsPath,
-        tag: isFolder ? "Folder" : (extensionBadge(title) ?? "Text"),
-        icon: isFolder ? "directory" : "file",
-        searchFields: [title, wsPath ?? "", `#${num}`, String(num)],
-      };
-    }
-    const title = stringOrEmpty(wire?.title) || `Attachment ${num}`;
-    return {
-      id: `restored:${wireType || "item"}:${num}`,
-      index: num,
-      label: title,
-      detail: `#${num} · Attachment`,
-      tag: "Attachment",
-      icon: "file",
-      searchFields: [title, `#${num}`, String(num)],
-    };
+    if (!wire) return null;
+    return describeWireAgentAttachment(wire, num, imageCounter, folderPaths);
   }
 
   if (
@@ -275,6 +456,7 @@ function describeAttachment(
       detail: `#${num} · ${kind.includes("issue") ? "Issue" : "PR"}`,
       tag: number || "Forge",
       icon: "file",
+      tone: "file",
       searchFields: [title, number, `#${num}`, String(num)],
     };
   }
@@ -290,6 +472,7 @@ function describeAttachment(
       detail: `#${num} · ${selector || "Browser element"}`,
       tag: "Element",
       icon: "file",
+      tone: "file",
       searchFields: [tagName, selector, `#${num}`, String(num)],
     };
   }
@@ -303,6 +486,7 @@ function describeAttachment(
       detail: `#${num} · Review comments`,
       tag: "Review",
       icon: "file",
+      tone: "file",
       searchFields: ["review", `#${num}`, String(num)],
     };
   }
@@ -317,6 +501,7 @@ function describeAttachment(
       detail: `#${num} · Chat history`,
       tag: "Chat",
       icon: "file",
+      tone: "file",
       searchFields: [title, "chat history", `#${num}`, String(num)],
     };
   }
@@ -324,17 +509,7 @@ function describeAttachment(
   return null;
 }
 
-export function buildAttachmentMentionItems(
-  attachments: readonly unknown[],
-  folderPaths: ReadonlySet<string>,
-): AttachmentMentionItem[] {
-  const imageCounter = { count: 0 };
-  const rawItems: RawAttachmentEntry[] = [];
-  for (let i = 0; i < attachments.length; i += 1) {
-    const described = describeAttachment(attachments[i], i, imageCounter, folderPaths);
-    if (described) rawItems.push(described);
-  }
-
+function finalizeMentionItems(rawItems: readonly RawAttachmentEntry[]): AttachmentMentionItem[] {
   const labelCounts = new Map<string, number>();
   for (const item of rawItems) {
     const key = item.label.toLowerCase();
@@ -366,10 +541,321 @@ export function buildAttachmentMentionItems(
       detail: item.detail,
       tag: item.tag,
       icon: item.icon,
+      tone: item.tone,
       insertToken: formatAtTag(tokenBase),
       searchFields: item.searchFields.filter(Boolean),
     };
   });
+}
+
+export function buildAttachmentMentionItems(
+  attachments: readonly unknown[],
+  folderPaths: ReadonlySet<string>,
+): AttachmentMentionItem[] {
+  const imageCounter = { count: 0 };
+  const rawItems: RawAttachmentEntry[] = [];
+  for (let i = 0; i < attachments.length; i += 1) {
+    const described = describeAttachment(attachments[i], i, imageCounter, folderPaths);
+    if (described) rawItems.push(described);
+  }
+  return finalizeMentionItems(rawItems);
+}
+
+/** Builds pill lookup for Composer mentions from active attachment items. */
+export function buildComposerPillLookup(
+  items: readonly AttachmentMentionItem[],
+): Map<string, PillDescriptor> {
+  const map = new Map<string, PillDescriptor>();
+  for (const item of items) {
+    const rawToken = item.insertToken;
+    if (!rawToken) continue;
+    if (!map.has(rawToken)) {
+      map.set(rawToken, {
+        rawToken,
+        displayLabel: stripQuotesFromAtToken(rawToken),
+        tone: item.tone,
+      });
+    }
+  }
+  return map;
+}
+
+/** Builds pill lookup for sent UserMessage bubbles from wire images + attachments. */
+export function buildSentMessagePillLookup(
+  images: readonly unknown[],
+  attachments: readonly unknown[],
+  folderPaths: ReadonlySet<string>,
+): Map<string, PillDescriptor> {
+  const imageCounter = { count: 0 };
+  const rawItems: RawAttachmentEntry[] = [];
+  let idx = 0;
+
+  for (const img of images) {
+    idx += 1;
+    imageCounter.count += 1;
+    const rec = asRecord(img);
+    const fileName = stringOrEmpty(rec?.fileName);
+    const label = fileName || `Image ${imageCounter.count}`;
+    rawItems.push({
+      id: `sent-img:${stringOrEmpty(rec?.id) || idx}`,
+      index: idx,
+      label,
+      detail: "",
+      icon: "file",
+      tone: "file",
+      searchFields: [label],
+    });
+  }
+
+  for (const att of attachments) {
+    idx += 1;
+    const rec = asRecord(att);
+    if (!rec) continue;
+    rawItems.push(describeWireAgentAttachment(rec, idx, imageCounter, folderPaths));
+  }
+
+  const finalized = finalizeMentionItems(rawItems);
+  const map = buildComposerPillLookup(finalized);
+
+  // Also register bare labels (without (#N) disambiguation) in case attachments reordered on wire.
+  for (const item of finalized) {
+    const plainToken = formatAtTag(item.label);
+    if (!map.has(plainToken)) {
+      map.set(plainToken, {
+        rawToken: plainToken,
+        displayLabel: stripQuotesFromAtToken(plainToken),
+        tone: item.tone,
+      });
+    }
+  }
+  return map;
+}
+
+function isValidBoundaryBeforeAt(text: string, index: number): boolean {
+  if (index <= 0) return true;
+  return !/[\w+]/.test(text[index - 1] ?? "");
+}
+
+function isValidBoundaryAfterToken(text: string, endIndex: number, rawToken: string): boolean {
+  if (rawToken.endsWith('"')) return true;
+  if (endIndex >= text.length) return true;
+  const next = text[endIndex] ?? "";
+  if (/\s/.test(next)) return true;
+  if (/[,;:!?)\]}>&]/.test(next)) return true;
+  // Allow sentence-ending period (e.g. `@report.pdf.`) without matching prefix of `@app.tsx`.
+  if (next === ".") {
+    const afterDot = text[endIndex + 1];
+    return afterDot === undefined || /\s/.test(afterDot);
+  }
+  return false;
+}
+
+function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart <= bEnd && bStart <= aEnd;
+}
+
+function matchQuotedAtToken(text: string, start: number): string | null {
+  if (!text.startsWith('@"', start)) return null;
+  let i = start + 2;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") return null;
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      if (i === start + 2) return null;
+      return text.slice(start, i + 1);
+    }
+    i += 1;
+  }
+  return null;
+}
+
+export function findPillRanges(
+  text: string,
+  lookup: ReadonlyMap<string, PillDescriptor>,
+  options?: {
+    activeMention?: MentionRange | null;
+    fallbackQuotedMentions?: boolean;
+  },
+): PillRange[] {
+  if (!text || (lookup.size === 0 && !options?.fallbackQuotedMentions)) {
+    return [];
+  }
+
+  const sortedEntries = Array.from(lookup.values()).sort(
+    (a, b) => b.rawToken.length - a.rawToken.length,
+  );
+  const active = options?.activeMention ?? null;
+  const fallbackQuoted = options?.fallbackQuotedMentions === true;
+  const ranges: PillRange[] = [];
+
+  let i = 0;
+  while (i < text.length) {
+    const atIndex = text.indexOf("@", i);
+    if (atIndex < 0) break;
+
+    if (!isValidBoundaryBeforeAt(text, atIndex)) {
+      i = atIndex + 1;
+      continue;
+    }
+
+    let matched: PillRange | null = null;
+    for (const descriptor of sortedEntries) {
+      const token = descriptor.rawToken;
+      if (!text.startsWith(token, atIndex)) continue;
+      const end = atIndex + token.length;
+      if (!isValidBoundaryAfterToken(text, end, token)) continue;
+      if (active && rangesOverlap(atIndex, end, active.start, active.end)) continue;
+      matched = {
+        start: atIndex,
+        end,
+        rawToken: token,
+        displayLabel: descriptor.displayLabel,
+        tone: descriptor.tone,
+      };
+      break;
+    }
+
+    if (!matched && fallbackQuoted) {
+      const quoted = matchQuotedAtToken(text, atIndex);
+      if (quoted) {
+        const end = atIndex + quoted.length;
+        if (!active || !rangesOverlap(atIndex, end, active.start, active.end)) {
+          matched = {
+            start: atIndex,
+            end,
+            rawToken: quoted,
+            displayLabel: stripQuotesFromAtToken(quoted),
+            tone: "file",
+          };
+        }
+      }
+    }
+
+    if (matched) {
+      ranges.push(matched);
+      i = matched.end;
+    } else {
+      i = atIndex + 1;
+    }
+  }
+
+  return ranges;
+}
+
+export function segmentTextWithPills(
+  text: string,
+  lookup: ReadonlyMap<string, PillDescriptor>,
+  options?: {
+    activeMention?: MentionRange | null;
+    fallbackQuotedMentions?: boolean;
+  },
+): TextSegment[] {
+  const ranges = findPillRanges(text, lookup, options);
+  if (ranges.length === 0) {
+    return text.length > 0 ? [{ kind: "text", text, start: 0, end: text.length }] : [];
+  }
+  const segments: TextSegment[] = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start > cursor) {
+      segments.push({
+        kind: "text",
+        text: text.slice(cursor, range.start),
+        start: cursor,
+        end: range.start,
+      });
+    }
+    segments.push({
+      kind: "pill",
+      start: range.start,
+      end: range.end,
+      rawToken: range.rawToken,
+      displayLabel: range.displayLabel,
+      tone: range.tone,
+    });
+    cursor = range.end;
+  }
+  if (cursor < text.length) {
+    segments.push({
+      kind: "text",
+      text: text.slice(cursor),
+      start: cursor,
+      end: text.length,
+    });
+  }
+  return segments;
+}
+
+/**
+ * Deletes an entire mention pill when backspacing immediately after (or inside) it,
+ * or immediately after its auto-inserted trailing space at line end / right after insertion.
+ */
+export function computePillBackspaceDeletion(input: {
+  text: string;
+  cursor: number;
+  pills: readonly PillRange[];
+  justInsertedEnd?: number | null;
+}): { text: string; cursor: number } | null {
+  const { text, cursor, pills, justInsertedEnd } = input;
+  if (cursor <= 0 || pills.length === 0) return null;
+
+  for (const pill of pills) {
+    if (cursor === pill.end || (cursor > pill.start && cursor < pill.end)) {
+      return {
+        text: text.slice(0, pill.start) + text.slice(pill.end),
+        cursor: pill.start,
+      };
+    }
+    if (
+      cursor === pill.end + 1 &&
+      text[pill.end] === " " &&
+      (justInsertedEnd === cursor || cursor === text.length || text[cursor] === "\n")
+    ) {
+      return {
+        text: text.slice(0, pill.start) + text.slice(cursor),
+        cursor: pill.start,
+      };
+    }
+  }
+  return null;
+}
+
+export function computePillForwardDelete(input: {
+  text: string;
+  cursor: number;
+  pills: readonly PillRange[];
+}): { text: string; cursor: number } | null {
+  const { text, cursor, pills } = input;
+  for (const pill of pills) {
+    if (cursor === pill.start || (cursor > pill.start && cursor < pill.end)) {
+      return {
+        text: text.slice(0, pill.start) + text.slice(pill.end),
+        cursor: pill.start,
+      };
+    }
+  }
+  return null;
+}
+
+export function computePillArrowTarget(input: {
+  cursor: number;
+  direction: "left" | "right";
+  pills: readonly PillRange[];
+}): number | null {
+  const { cursor, direction, pills } = input;
+  for (const pill of pills) {
+    if (direction === "left" && cursor === pill.end) {
+      return pill.start;
+    }
+    if (direction === "right" && cursor === pill.start) {
+      return pill.end;
+    }
+  }
+  return null;
 }
 
 function mergeMatchRanges(indices: readonly number[]): MatchRange[] {

@@ -7,10 +7,11 @@ import { getListingAssetsRpc } from "../shared/contracts";
 import { setAttachlyIconUri } from "./folder-registry";
 
 const FEATURE_BADGES = [
-  { label: "@ Attached Files", detail: "Replaces native @ directory lookup" },
+  { label: "@ Attached Items", detail: "Replaces native @ directory lookup" },
+  { label: "Inline Grey Pills", detail: "Atomic pills in composer & sent bubbles" },
+  { label: "Select Text → Add to Chat", detail: "Quote any message text as an attached chip" },
+  { label: "Folder Add & Drag", detail: "Right-click or drag folders from Files tab" },
   { label: "Smart Disambiguation", detail: "Auto-qualifies duplicate names (#1, #2 or path)" },
-  { label: "Folder Add to Chat", detail: "Right-click any folder in native Files tab" },
-  { label: "Folder Drag & Drop", detail: "Drag folders from Files tab onto chat" },
   { label: "Full Path Only", detail: "Zero folder contents dumped into prompt" },
 ] as const;
 

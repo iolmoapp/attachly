@@ -21,9 +21,16 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import {
   applyAttachmentTagReplacement,
   buildAttachmentMentionItems,
+  buildComposerPillLookup,
+  buildSentMessagePillLookup,
   filterAttachmentMentionItems,
   findActiveAtMention,
+  formatQuoteSubtitle,
+  parseMessageQuoteText,
+  segmentTextWithPills,
   type AttachmentAutocompleteOption,
+  type MentionRange,
+  type PillDescriptor,
 } from "../shared/mentions";
 import {
   WORKSPACE_FILE_DRAG_MIME,
@@ -34,12 +41,17 @@ import {
   getAttachlyIconUri,
   getAttachedFolderPaths,
   getFolderRegistryVersion,
+  getQuotedMessageMeta,
   getWorkspaceRoot,
   isAttachedFolder,
   registerAttachedFolder,
+  registerQuotedMessage,
   rememberWorkspaceRoot,
   subscribeFolderRegistry,
 } from "./folder-registry";
+import { AttachlyRichComposerInput } from "./rich-editor";
+import { installSelectionQuoteController } from "./selection-quote";
+import { installAttachlyStyles } from "./styles";
 
 type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
 
@@ -55,6 +67,7 @@ interface PatchedRuntimeState {
   wrappedJsx: JsxFn;
   wrappedJsxs: JsxFn;
   refCount: number;
+  disposeSideEffects: (() => void) | null;
 }
 
 interface ComposerTextSource {
@@ -197,7 +210,20 @@ function MutedIcon({ name, size }: { name: string; size: number }) {
   );
 }
 
+interface ComposerEditorContextValue {
+  pillLookup: ReadonlyMap<string, PillDescriptor>;
+  activeMention: MentionRange | null;
+  lastInsertedPillEndRef: { current: number | null };
+}
+
+interface UserMessageContextValue {
+  pillLookup: ReadonlyMap<string, PillDescriptor>;
+  hasAttachments: boolean;
+}
+
 const AttachlyPopoverCtx = createContext<PopoverOverride | null>(null);
+const AttachlyComposerEditorCtx = createContext<ComposerEditorContextValue | null>(null);
+const AttachlyUserMessageCtx = createContext<UserMessageContextValue | null>(null);
 const AttachlyExplorerCtx = createContext<ExplorerContextValue | null>(null);
 const AttachlyFolderRowCtx = createContext<FolderRowContextValue | null>(null);
 const AttachlyFolderMenuCtx = createContext<FolderMenuContextValue | null>(null);
@@ -360,6 +386,55 @@ function isAttachlyLocalPluginTileProps(props: Record<string, unknown>): boolean
   return true;
 }
 
+function isComposerRichTextInputProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  const dataSet = asRecord(props.dataSet);
+  return Boolean(
+    dataSet &&
+      "composerInput" in dataSet &&
+      typeof props.placeholderTextColor === "string" &&
+      "initialValue" in props &&
+      typeof props.onChangeText === "function",
+  );
+}
+
+function isUserMessageProps(props: Record<string, unknown>): boolean {
+  return Boolean(
+    typeof props.itemId === "string" &&
+      typeof props.message === "string" &&
+      typeof props.timestamp === "number" &&
+      ("images" in props || "attachments" in props || "isPending" in props) &&
+      !("textSource" in props),
+  );
+}
+
+function isUserMessageTextProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  return Boolean(
+    asRecord(props.dataSet)?.messageText === "true" &&
+      props.selectable === true &&
+      typeof props.children === "string",
+  );
+}
+
+function registerQuotesFromAttachments(attachments: readonly unknown[]): void {
+  for (const item of attachments) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const wire = rec.kind === "agent_attachment" ? asRecord(rec.attachment) : rec;
+    if (!wire || wire.type !== "text" || typeof wire.text !== "string") continue;
+    const parsed = parseMessageQuoteText(wire.text);
+    if (!parsed) continue;
+    const title = typeof wire.title === "string" ? wire.title.trim() : "";
+    if (!title) continue;
+    registerQuotedMessage({
+      title,
+      source: parsed.source,
+      preview: parsed.body,
+    });
+  }
+}
+
 /** Extracts `attachments` from the composer's MessageInput subtree without touching host internals. */
 function extractComposerAttachments(node: unknown, depth = 0): readonly unknown[] {
   if (depth > 6 || !node) return [];
@@ -419,6 +494,7 @@ function clearDescendantNonDraggable(root: WebElementLike): void {
 function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
   const renderOrig = (type: unknown, props: Record<string, unknown>, key?: unknown) =>
     Array.isArray(props.children) ? origJsxs(type, props, key) : origJsx(type, props, key);
+
   function AttachlyAutocompleteBinding(rawProps: Record<string, unknown>) {
     const {
       __attachlyOrigType: OrigType,
@@ -439,6 +515,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
 
     const { text, cursor, recall, configuration, inputRef, show, children } = rest;
     const innerRef = useRef<ComposerAutocompleteHandle | null>(null);
+    const lastInsertedPillEndRef = useRef<number | null>(null);
 
     const userInput = useSyncExternalStore(text.subscribe, text.getSnapshot, text.getSnapshot);
     const cursorIndex = useSyncExternalStore(cursor.subscribe, cursor.getState, cursor.getState);
@@ -456,11 +533,18 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     );
 
     const rawAttachments = extractComposerAttachments(children);
+    useEffect(() => {
+      if (rawAttachments.length > 0) {
+        registerQuotesFromAttachments(rawAttachments);
+      }
+    }, [rawAttachments]);
+
     const mentionItems = useMemo(
       () => buildAttachmentMentionItems(rawAttachments, getAttachedFolderPaths()),
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [rawAttachments, folderVersion],
     );
+    const pillLookup = useMemo(() => buildComposerPillLookup(mentionItems), [mentionItems]);
 
     const options = useMemo(
       () => (activeMention ? filterAttachmentMentionItems(mentionItems, activeMention.query) : []),
@@ -546,6 +630,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
           mention: liveMention,
           insertToken: picked.insertToken,
         });
+        lastInsertedPillEndRef.current = replaced.cursor;
         if (typeof inputRef?.current?.replaceText === "function") {
           inputRef.current.replaceText(replaced.text, {
             start: replaced.cursor,
@@ -618,16 +703,113 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       };
     }, [activeMention, handleSelect, options, ourVisible, selectedIndex, status]);
 
+    const editorCtx = useMemo<ComposerEditorContextValue>(
+      () => ({
+        pillLookup,
+        activeMention,
+        lastInsertedPillEndRef,
+      }),
+      [activeMention, pillLookup],
+    );
+
     const innerEl = renderOrig(OrigType, {
       ...rest,
       ref: innerRef,
       text: maskedText,
     });
 
-    return origJsx(AttachlyPopoverCtx.Provider, {
-      value: popoverOverride,
-      children: innerEl,
+    return origJsx(AttachlyComposerEditorCtx.Provider, {
+      value: editorCtx,
+      children: origJsx(AttachlyPopoverCtx.Provider, {
+        value: popoverOverride,
+        children: innerEl,
+      }),
     });
+  }
+
+  function AttachlyRichComposerInputBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const editorCtx = useContext(AttachlyComposerEditorCtx);
+    if (!editorCtx || Platform.OS !== "web") {
+      return origJsx(OrigType, rest);
+    }
+    return origJsx(AttachlyRichComposerInput, {
+      ...rest,
+      pillLookup: editorCtx.pillLookup,
+      activeMention: editorCtx.activeMention,
+      lastInsertedPillEndRef: editorCtx.lastInsertedPillEndRef,
+    });
+  }
+
+  function AttachlyUserMessageBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      images?: readonly unknown[];
+      attachments?: readonly unknown[];
+      [key: string]: unknown;
+    };
+    const folderVersion = useSyncExternalStore(
+      subscribeFolderRegistry,
+      getFolderRegistryVersion,
+      getFolderRegistryVersion,
+    );
+    const images = Array.isArray(rest.images) ? rest.images : [];
+    const attachments = Array.isArray(rest.attachments) ? rest.attachments : [];
+
+    useEffect(() => {
+      if (attachments.length > 0) {
+        registerQuotesFromAttachments(attachments);
+      }
+    }, [attachments]);
+
+    const pillLookup = useMemo(
+      () => buildSentMessagePillLookup(images, attachments, getAttachedFolderPaths()),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [images, attachments, folderVersion],
+    );
+
+    const ctxValue = useMemo<UserMessageContextValue>(
+      () => ({
+        pillLookup,
+        hasAttachments: images.length > 0 || attachments.length > 0,
+      }),
+      [attachments.length, images.length, pillLookup],
+    );
+
+    return origJsx(AttachlyUserMessageCtx.Provider, {
+      value: ctxValue,
+      children: renderOrig(OrigType, rest),
+    });
+  }
+
+  function AttachlyUserMessageTextBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const msgCtx = useContext(AttachlyUserMessageCtx);
+    if (!msgCtx || Platform.OS !== "web" || typeof rest.children !== "string") {
+      return origJsx(OrigType, rest);
+    }
+    const segments = segmentTextWithPills(rest.children, msgCtx.pillLookup, {
+      fallbackQuotedMentions: msgCtx.hasAttachments,
+    });
+    if (!segments.some((seg) => seg.kind === "pill")) {
+      return origJsx(OrigType, rest);
+    }
+    const children = segments.map((seg) => {
+      if (seg.kind === "text") {
+        return seg.text;
+      }
+      return origJsx(
+        "span",
+        {
+          className: `attachly-pill attachly-message-pill attachly-pill--${seg.tone}`,
+          "data-attachly-pill": "true",
+          "data-tone": seg.tone,
+          children: seg.displayLabel,
+        },
+        `pill-${seg.start}`,
+      );
+    });
+    return origJsx(OrigType, { ...rest, children });
   }
 
   function AttachlyPopoverBridge(rawProps: Record<string, unknown>) {
@@ -896,24 +1078,45 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       if (!Array.isArray(entries) || entries.length === 0 || folderVersion < 0) return entries;
       let changed = false;
       const next = entries.map((entry) => {
+        if (!entry) return entry;
         if (
-          !entry ||
-          entry.testID !== "composer-workspace-file-attachment-pill" ||
-          typeof entry.detail !== "string" ||
-          !isAttachedFolder(entry.detail)
+          entry.testID === "composer-workspace-file-attachment-pill" &&
+          typeof entry.detail === "string" &&
+          isAttachedFolder(entry.detail)
         ) {
-          return entry;
+          changed = true;
+          return {
+            ...entry,
+            type: "Folder",
+            kind: { type: "file", fileType: "Folder" },
+            lead: {
+              type: "icon",
+              icon: origJsx(MutedIcon, { name: "Folder", size: 14 }),
+            },
+          };
         }
-        changed = true;
-        return {
-          ...entry,
-          type: "Folder",
-          kind: { type: "file", fileType: "Folder" },
-          lead: {
-            type: "icon",
-            icon: origJsx(MutedIcon, { name: "Folder", size: 14 }),
-          },
-        };
+        if (
+          typeof entry.title === "string" &&
+          (entry.testID === "composer-restored-attachment-pill" ||
+            entry.type === "Text" ||
+            entry.type === "" ||
+            entry.type === undefined)
+        ) {
+          const quoteMeta = getQuotedMessageMeta(entry.title);
+          if (quoteMeta) {
+            changed = true;
+            return {
+              ...entry,
+              type: "Quote",
+              detail: formatQuoteSubtitle(quoteMeta.source),
+              lead: {
+                type: "icon",
+                icon: origJsx(MutedIcon, { name: "TextQuote", size: 14 }),
+              },
+            };
+          }
+        }
+        return entry;
       });
       return changed ? next : entries;
     }, [entries, folderVersion]);
@@ -934,11 +1137,25 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       getFolderRegistryVersion,
       getFolderRegistryVersion,
     );
-    if (!isAttachedFolder(subtitle) || folderVersion < 0) {
+    if (folderVersion < 0) {
       return origJsx(OrigType, { ...rest, subtitle });
     }
-    const folderIcon = origJsx(MutedIcon, { name: "Folder", size: 14 });
-    return origJsx(OrigType, { ...rest, subtitle, icon: folderIcon });
+    if (isAttachedFolder(subtitle)) {
+      const folderIcon = origJsx(MutedIcon, { name: "Folder", size: 14 });
+      return origJsx(OrigType, { ...rest, subtitle, icon: folderIcon });
+    }
+    if (subtitle === "Text" && typeof rest.title === "string") {
+      const quoteMeta = getQuotedMessageMeta(rest.title);
+      if (quoteMeta) {
+        const quoteIcon = origJsx(MutedIcon, { name: "TextQuote", size: 14 });
+        return origJsx(OrigType, {
+          ...rest,
+          subtitle: formatQuoteSubtitle(quoteMeta.source),
+          icon: quoteIcon,
+        });
+      }
+    }
+    return origJsx(OrigType, { ...rest, subtitle });
   }
 
   function AttachlyPluginTileBridge(rawProps: Record<string, unknown>) {
@@ -953,6 +1170,10 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
 
   const ownWrappers = new Set<unknown>([
     AttachlyAutocompleteBinding,
+    AttachlyRichComposerInputBridge,
+    AttachlyRichComposerInput,
+    AttachlyUserMessageBridge,
+    AttachlyUserMessageTextBridge,
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
@@ -967,6 +1188,9 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
 
   return {
     AttachlyAutocompleteBinding,
+    AttachlyRichComposerInputBridge,
+    AttachlyUserMessageBridge,
+    AttachlyUserMessageTextBridge,
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
@@ -995,6 +1219,7 @@ export function installAttachlyController(): () => void {
       wrappedJsx: origJsx,
       wrappedJsxs: origJsxs,
       refCount: 0,
+      disposeSideEffects: null,
     };
 
     const wrappers = createWrappers(origJsx, origJsxs);
@@ -1003,7 +1228,7 @@ export function installAttachlyController(): () => void {
       function attachlyJsx(type: unknown, props: Record<string, unknown>, key?: unknown): unknown {
         if (
           nextState.refCount > 0 &&
-          typeof type === "function" &&
+          (typeof type === "function" || (typeof type === "object" && type !== null)) &&
           props &&
           typeof props === "object" &&
           !wrappers.ownWrappers.has(type)
@@ -1013,6 +1238,30 @@ export function installAttachlyController(): () => void {
           if (isComposerAutocompleteBindingProps(props)) {
             return origJsx(
               wrappers.AttachlyAutocompleteBinding,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isComposerRichTextInputProps(props)) {
+            return origJsx(
+              wrappers.AttachlyRichComposerInputBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isUserMessageProps(props)) {
+            return origJsx(
+              wrappers.AttachlyUserMessageBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isUserMessageTextProps(props)) {
+            return origJsx(
+              wrappers.AttachlyUserMessageTextBridge,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );
@@ -1108,10 +1357,21 @@ export function installAttachlyController(): () => void {
     }
   }
 
+  if (state.refCount === 0 && !state.disposeSideEffects) {
+    const disposeStyles = installAttachlyStyles();
+    const disposeSelectionQuote = installSelectionQuoteController();
+    state.disposeSideEffects = () => {
+      disposeSelectionQuote();
+      disposeStyles();
+    };
+  }
+
   state.refCount += 1;
   return () => {
     state!.refCount = Math.max(0, state!.refCount - 1);
     if (state!.refCount === 0 && runtime[PATCH_STATE_KEY] === state) {
+      state!.disposeSideEffects?.();
+      state!.disposeSideEffects = null;
       if (runtime.jsx === state!.wrappedJsx) {
         runtime.jsx = state!.origJsx;
       }

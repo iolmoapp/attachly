@@ -1,10 +1,11 @@
 {
   "id": "attachly",
   "name": "Attachly",
-  "description": "Tag already-attached files with @ in the composer (replacing native @ directory autocomplete) and attach folders by full path via right-click or drag-and-drop from the native Files tab.",
+  "description": "Tag already-attached files with @ and neutral grey inline pills in the composer, quote selected message text with Add to chat, and attach folders by full path via right-click or drag-and-drop from the native Files tab.",
   "icon": "assets/icon.png",
   "media": [
     "assets/hero.png",
+    "assets/quotes.png",
     "assets/folders.png",
     "assets/before-after.png"
   ],

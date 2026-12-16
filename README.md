@@ -1,16 +1,18 @@
 # Attachly
 
-Tag already-attached files, images, and folders with `@` in the [Paseo](https://paseo.sh) composer (replacing Paseo's native `@` directory lookup) and attach folders by full path via right-click or drag-and-drop from the native Files tab.
+Tag already-attached files, images, message quotes, and folders with `@` and neutral grey inline pills in the [Paseo](https://paseo.sh) composer (replacing Paseo's native `@` directory lookup), quote selected message text with **Add to chat**, and attach folders by full path via right-click or drag-and-drop from the native Files tab.
 
 ![Attachly Hero](assets/hero.png)
 
 ## Features
 
-- **Tag attached files with `@`:** Typing `@` in the composer lists only files, images, and folders already attached to the current draft, eliminating root/workspace directory noise while leaving `/` slash commands untouched.
-- **Smart filtering & disambiguation:** Fuzzy-match by name, path, or `#N` index (`@#2`), navigate with `↑`/`↓`/`Enter`/`Tab`/`Esc`, and automatically disambiguate duplicate filenames.
-- **Right-click folder → Add to chat:** Adds **Add to chat** to folder context menus in Paseo's native Files tab.
-- **Drag folder → chat:** Drag any folder from the native Files tab directly into the composer (desktop/web) to attach it with a folder icon chip.
-- **Path-only folder chips:** Attaches only the full folder path and never enumerates or dumps folder contents into your prompt.
+- **Tag attached items with `@`:** Typing `@` in the composer lists only files, images, message quotes, and folders already attached to the current draft, eliminating root/workspace directory noise while leaving `/` slash commands untouched.
+- **Neutral grey inline mention pills:** Confirmed `@` tags render as light/dark-adaptive neutral grey pills inside both the live composer and sent user message bubbles, with atomic `Backspace`/`Delete`, `←`/`→` skipping, click-to-snap, Undo/Redo, and canonical plain-text copy/submit.
+- **Select text → Add to chat:** Highlight any text in an assistant or user message to pop up **Add to chat**, attaching the snippet as a deduplicated quote chip (**Assistant quote** / **User quote**) that is also taggable with `@` and routes cleanly to the active pane's composer.
+- **Smart filtering & disambiguation:** Fuzzy-match by name, quote text, path, or `#N` index (`@#2`), navigate with `↑`/`↓`/`Enter`/`Tab`/`Esc`, and automatically disambiguate duplicate filenames.
+- **Right-click or drag folders → chat:** Adds **Add to chat** to folder context menus and enables drag-and-drop for folders in Paseo's native Files tab (desktop/web), attaching only the full folder path without ever dumping folder contents.
+
+![Message Quotes](assets/quotes.png)
 
 ![Folder Attach](assets/folders.png)
 
@@ -23,16 +25,16 @@ Tag already-attached files, images, and folders with `@` in the [Paseo](https://
 
 ## Installation
 
-Install directly from GitHub:
-
-```bash
-paseo plugin add git:iolmoapp/attachly
-```
-
-Or once listed in the Paseo plugin registry:
+Install from the Paseo plugin registry:
 
 ```bash
 paseo plugin add iolmoapp/attachly
+```
+
+Or install directly from GitHub:
+
+```bash
+paseo plugin add git:iolmoapp/attachly
 ```
 
 ## Development

@@ -1,8 +1,8 @@
 {
   "name": "attachly",
   "private": true,
-  "version": "0.1.0",
-  "description": "Tag already-attached files with @ in the Paseo composer and attach folders by full path from the native Files tab.",
+  "version": "0.2.0",
+  "description": "Tag already-attached files with @ and neutral grey inline pills in the composer, quote selected message text with Add to chat, and attach folders by full path via right-click or drag-and-drop from the native Files tab.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,7 +21,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test shared/paths.test.ts shared/mentions.test.ts"
+    "test": "node --test shared/paths.test.ts shared/mentions.test.ts shared/composer-fiber.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.5",

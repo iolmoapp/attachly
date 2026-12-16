@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  appendMessageQuoteAttachment,
   applyAttachmentTagReplacement,
   buildAttachmentMentionItems,
+  buildComposerPillLookup,
+  buildMessageQuoteAttachment,
+  buildMessageQuoteTitle,
+  buildSentMessagePillLookup,
+  computePillArrowTarget,
+  computePillBackspaceDeletion,
+  computePillForwardDelete,
   filterAttachmentMentionItems,
   findActiveAtMention,
+  findPillRanges,
   hasActiveSlashCommand,
+  parseMessageQuoteText,
+  segmentTextWithPills,
 } from "./mentions.ts";
 
 test("findActiveAtMention detects @ at start and mid-sentence while ignoring emails", () => {
@@ -123,4 +134,157 @@ test("applyAttachmentTagReplacement inserts tag with single trailing space and a
   });
   assert.equal(resultEnd.text, 'Look at @"My Report.pdf" ');
   assert.equal(resultEnd.cursor, resultEnd.text.length);
+});
+
+test("findPillRanges & segmentTextWithPills render unquoted display labels, tones, and respect boundaries", () => {
+  const folders = new Set(["/repo/.github"]);
+  const quote = buildMessageQuoteAttachment({
+    text: "Backspacing after the pill should delete the whole pill",
+    source: "user",
+  })!;
+  const items = buildAttachmentMentionItems(
+    [
+      { kind: "file", attachment: { id: "1", fileName: "report.pdf", mimeType: "application/pdf" } },
+      {
+        kind: "image",
+        metadata: { id: "2", mimeType: "image/png", fileName: "Screenshot 2026-12-16 alle 16.59.44.png" },
+      },
+      { kind: "workspace_file", path: "/repo/.github", selection: { kind: "whole_file" } },
+      quote,
+    ],
+    folders,
+  );
+  const lookup = buildComposerPillLookup(items);
+
+  const text =
+    'Compare @report.pdf & @"Screenshot 2026-12-16 alle 16.59.44.png" in @.github. Also check ' +
+    quote.attachment.title.replace(/^/, '@"').replace(/$/, '"') +
+    " and user@report.pdf";
+  const segments = segmentTextWithPills(text, lookup);
+  const pills = segments.filter((s) => s.kind === "pill");
+
+  assert.equal(pills.length, 4);
+  assert.deepEqual(
+    pills.map((p) => ({ displayLabel: p.displayLabel, tone: p.tone })),
+    [
+      { displayLabel: "@report.pdf", tone: "file" },
+      { displayLabel: "@Screenshot 2026-12-16 alle 16.59.44.png", tone: "file" },
+      { displayLabel: "@.github", tone: "directory" },
+      { displayLabel: `@${quote.attachment.title}`, tone: "quote" },
+    ],
+  );
+
+  // Active mention being typed at cursor is excluded from pillification.
+  const active = findActiveAtMention("See @report.pdf", 15);
+  assert.equal(findPillRanges("See @report.pdf", lookup, { activeMention: active }).length, 0);
+});
+
+test("computePillBackspaceDeletion, forward delete, and arrow skipping treat pills atomically", () => {
+  const items = buildAttachmentMentionItems(
+    [
+      { kind: "file", attachment: { id: "1", fileName: "report.pdf", mimeType: "application/pdf" } },
+      {
+        kind: "image",
+        metadata: { id: "2", mimeType: "image/png", fileName: "Screenshot 2026.png" },
+      },
+    ],
+    new Set(),
+  );
+  const lookup = buildComposerPillLookup(items);
+
+  // 1. Flush immediately after pill deletes the entire pill.
+  const text1 = 'Check @"Screenshot 2026.png" next';
+  const pills1 = findPillRanges(text1, lookup);
+  const flushEnd = pills1[0]!.end;
+  assert.deepEqual(
+    computePillBackspaceDeletion({ text: text1, cursor: flushEnd, pills: pills1 }),
+    { text: "Check  next", cursor: 6 },
+  );
+
+  // 2. Immediately after auto-inserted trailing space deletes pill + space in one keypress.
+  assert.deepEqual(
+    computePillBackspaceDeletion({
+      text: text1,
+      cursor: flushEnd + 1,
+      pills: pills1,
+      justInsertedEnd: flushEnd + 1,
+    }),
+    { text: "Check next", cursor: 6 },
+  );
+
+  // 3. Trailing space before another word (not just inserted) lets Backspace remove space first.
+  assert.equal(
+    computePillBackspaceDeletion({ text: text1, cursor: flushEnd + 1, pills: pills1 }),
+    null,
+  );
+
+  // 4. Trailing space at end of input deletes whole pill + trailing space in one keypress.
+  const textEnd = "Check @report.pdf ";
+  const pillsEnd = findPillRanges(textEnd, lookup);
+  assert.deepEqual(
+    computePillBackspaceDeletion({ text: textEnd, cursor: textEnd.length, pills: pillsEnd }),
+    { text: "Check ", cursor: 6 },
+  );
+
+  // 5. Forward delete at start of pill removes the entire pill.
+  assert.deepEqual(
+    computePillForwardDelete({ text: text1, cursor: pills1[0]!.start, pills: pills1 }),
+    { text: "Check  next", cursor: 6 },
+  );
+
+  // 6. ArrowLeft from end jumps to start; ArrowRight from start jumps to end.
+  assert.equal(
+    computePillArrowTarget({ cursor: pills1[0]!.end, direction: "left", pills: pills1 }),
+    pills1[0]!.start,
+  );
+  assert.equal(
+    computePillArrowTarget({ cursor: pills1[0]!.start, direction: "right", pills: pills1 }),
+    pills1[0]!.end,
+  );
+});
+
+test("message quote attachment helpers build, parse, deduplicate, and match sent-message pills", () => {
+  const title = buildMessageQuoteTitle('  First   line\nwith "quotes" and a longer explanation for truncation  ');
+  assert.ok(title.length <= 36);
+  assert.ok(!title.includes('"'));
+  assert.ok(title.endsWith("…"));
+
+  const att = buildMessageQuoteAttachment({
+    text: "Use exponential backoff with jitter for retries.",
+    source: "assistant",
+  })!;
+  assert.equal(att.kind, "agent_attachment");
+  assert.equal(att.attachment.type, "text");
+  assert.equal(att.attachment.mimeType, "text/plain");
+  assert.deepEqual(parseMessageQuoteText(att.attachment.text), {
+    source: "assistant",
+    body: "Use exponential backoff with jitter for retries.",
+  });
+
+  // Deduplication prevents adding the same quote twice.
+  const once = appendMessageQuoteAttachment([], att);
+  const twice = appendMessageQuoteAttachment(once, att);
+  assert.equal(once.length, 1);
+  assert.equal(twice.length, 1);
+
+  // Sent message lookup resolves image, folder, quote tones, and falls back for quoted @ mentions.
+  const sentLookup = buildSentMessagePillLookup(
+    [{ id: "img1", fileName: "shot 1.png" }],
+    [
+      { type: "text", mimeType: "text/plain", title: ".github", text: "Workspace file: /repo/.github" },
+      att.attachment,
+    ],
+    new Set(["/repo/.github"]),
+  );
+  const sentText = `See @"shot 1.png", @.github, @"${att.attachment.title}", and @"fallback image.png"`;
+  const sentPills = findPillRanges(sentText, sentLookup, { fallbackQuotedMentions: true });
+  assert.deepEqual(
+    sentPills.map((p) => ({ display: p.displayLabel, tone: p.tone })),
+    [
+      { display: "@shot 1.png", tone: "file" },
+      { display: "@.github", tone: "directory" },
+      { display: `@${att.attachment.title}`, tone: "quote" },
+      { display: "@fallback image.png", tone: "file" },
+    ],
+  );
 });
