@@ -1,12 +1,23 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { installAttachlyController } from "./client/controller";
-import { rememberWorkspaceRoot, setAttachlyIconUri } from "./client/folder-registry";
+import {
+  rememberWorkspaceRoot,
+  setAgentMessageAttachmentsFetcher,
+  setAttachlyIconUri,
+} from "./client/folder-registry";
 import { AttachlyShowcaseScreen } from "./client/settings-showcase";
-import { getListingAssetsRpc } from "./shared/contracts";
+import { getAgentMessageAttachmentsRpc, getListingAssetsRpc } from "./shared/contracts";
 
 export default function contribute(client: PluginClientContext) {
   let disposed = false;
   const cleanups: Array<() => void> = [];
+
+  setAgentMessageAttachmentsFetcher((agentId) =>
+    client.rpc(getAgentMessageAttachmentsRpc, { agentId }),
+  );
+  cleanups.push(() => {
+    setAgentMessageAttachmentsFetcher(null);
+  });
 
   // Preload icon so Settings -> Plugins replaces the placeholder "A" tile immediately.
   void client

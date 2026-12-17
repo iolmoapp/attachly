@@ -77,9 +77,9 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "0.2.1",
+      version: "0.3.0",
       description:
-        "Tag already-attached files with @ and neutral grey inline pills in the composer, quote selected message text with Add to chat, and attach folders by full path via right-click or drag-and-drop from the native Files tab.",
+        "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N refs), quote selected message text with Add to chat, attach folders by full path, and preserve folder/quote attachments across reloads and forks.",
     };
   }
 
@@ -104,7 +104,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       id: "hero",
       title: "@ File Tags",
       caption:
-        "Type @ in the composer to tag attached files, images, quotes, and folders as neutral grey inline pills — replacing Paseo's native directory list.",
+        "Type @ in the composer to tag attached files, images, quotes (@quote-N), and folders as neutral grey inline pills — listed #1 to newest at bottom.",
       uri: heroUri,
     });
   }
@@ -113,7 +113,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       id: "quotes",
       title: "Message Quotes",
       caption:
-        "Highlight any assistant or user message text and click Add to chat to attach a deduplicated quote chip that can also be referenced inline with @.",
+        "Highlight any assistant or user message text and click Add to chat to attach a numbered quote chip referenced inline with concise @quote-1 tokens (zero context duplication).",
       uri: quotesUri,
     });
   }
@@ -131,7 +131,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       id: "before-after",
       title: "Before & After",
       caption:
-        "Replaces @ directory noise with neutral grey inline pills, one-click message quoting, and full-path folder attachment.",
+        "Replaces @ directory noise with #1→newest attachment picking, concise @quote-N pills, preserved folder/quote chips across forks, and full-path folder attach.",
       uri: beforeAfterUri,
     });
   }
@@ -140,7 +140,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
     iconUri,
     media,
     overview,
-    version: pkg.version ?? "0.2.1",
+    version: pkg.version ?? "0.3.0",
     description: manifest.description ?? pkg.description ?? "",
   };
   return cachedAssets;

@@ -34,6 +34,7 @@ export interface AttachmentMentionItem {
   icon: AttachmentAutocompleteIcon;
   tone: PillTone;
   insertToken: string;
+  pillTooltip?: string;
   searchFields: readonly string[];
 }
 
@@ -51,6 +52,7 @@ export interface PillDescriptor {
   rawToken: string;
   displayLabel: string;
   tone: PillTone;
+  tooltip?: string;
 }
 
 export interface PillRange {
@@ -59,6 +61,7 @@ export interface PillRange {
   rawToken: string;
   displayLabel: string;
   tone: PillTone;
+  tooltip?: string;
 }
 
 export type TextSegment =
@@ -70,12 +73,24 @@ export type TextSegment =
       rawToken: string;
       displayLabel: string;
       tone: PillTone;
+      tooltip?: string;
     };
+
+export interface WireTextAttachment {
+  type: "text";
+  mimeType: "text/plain";
+  title: string;
+  text: string;
+}
 
 const INVALID_SLASH_QUERY_CHARS = /[/\s\n\r\t"']/;
 const INVALID_MENTION_QUERY_CHARS = /[\s\n\r\t"'<>]/;
-const QUOTED_MESSAGE_PREFIX_RE = /^Quoted from (assistant message|user message|conversation):\n([\s\S]+)$/;
-const MAX_QUOTE_TITLE_LENGTH = 36;
+const QUOTED_MESSAGE_PREFIX_RE =
+  /^Quoted from (assistant message|user message|conversation)(?: \(@(quote-\d+)\))?:\n([\s\S]+)$/;
+const WORKSPACE_FILE_BLOCK_RE = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/;
+const PROMPT_ATTACHMENT_BOUNDARY_RE =
+  /(?:^|\n\n)(?=Workspace file: |Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
+const MAX_QUOTE_TITLE_LENGTH = 28;
 
 /** Mirrors Paseo's slash-command detector so `/` menus keep full priority over `@`. */
 export function hasActiveSlashCommand(text: string, cursorIndex: number): boolean {
@@ -166,13 +181,13 @@ export function stripQuotesFromAtToken(rawToken: string): string {
   return rawToken;
 }
 
-export function buildMessageQuoteTitle(rawText: string): string {
+export function buildMessageQuoteTitle(rawText: string, maxLen = MAX_QUOTE_TITLE_LENGTH): string {
   const normalized = rawText.replace(/\s+/g, " ").replace(/"/g, "'").trim();
   if (!normalized) return "Selected text";
-  if (normalized.length <= MAX_QUOTE_TITLE_LENGTH) return normalized;
-  const sliced = normalized.slice(0, MAX_QUOTE_TITLE_LENGTH - 1);
+  if (normalized.length <= maxLen) return normalized;
+  const sliced = normalized.slice(0, maxLen - 1);
   const lastSpace = sliced.lastIndexOf(" ");
-  const cut = lastSpace >= Math.floor(MAX_QUOTE_TITLE_LENGTH * 0.55) ? sliced.slice(0, lastSpace) : sliced;
+  const cut = lastSpace >= Math.floor(maxLen * 0.55) ? sliced.slice(0, lastSpace) : sliced;
   return `${cut.trimEnd()}…`;
 }
 
@@ -182,34 +197,66 @@ export function formatQuoteSubtitle(source: MessageQuoteSource): string {
   return "Quote";
 }
 
-export function parseMessageQuoteText(text: string): { source: MessageQuoteSource; body: string } | null {
+export function parseMessageQuoteText(
+  text: string,
+): { source: MessageQuoteSource; body: string; quoteRef: string | null } | null {
   const match = QUOTED_MESSAGE_PREFIX_RE.exec(text);
   if (!match) return null;
   const label = match[1];
-  const body = match[2] ?? "";
+  const quoteRef = match[2] ?? null;
+  const body = match[3] ?? "";
   const source: MessageQuoteSource =
     label === "assistant message" ? "assistant" : label === "user message" ? "user" : "message";
-  return { source, body };
+  return { source, body, quoteRef };
+}
+
+export function nextMessageQuoteNumber(current: readonly unknown[]): number {
+  let maxNum = 0;
+  let quoteCount = 0;
+  for (const candidate of current) {
+    const rec = asRecord(candidate);
+    if (!rec) continue;
+    const wire = rec.kind === "agent_attachment" ? asRecord(rec.attachment) : rec;
+    if (!wire || wire.type !== "text" || typeof wire.text !== "string") continue;
+    const parsed = parseMessageQuoteText(wire.text);
+    if (!parsed) continue;
+    quoteCount += 1;
+    if (parsed.quoteRef) {
+      const m = /^quote-(\d+)$/.exec(parsed.quoteRef);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+  }
+  return Math.max(maxNum, quoteCount) + 1;
 }
 
 export function buildMessageQuoteAttachment(input: {
   text: string;
   source: MessageQuoteSource;
+  quoteNumber?: number;
 }): MessageQuoteAgentAttachment | null {
   const cleaned = input.text.trim();
   if (!cleaned) return null;
+  const num =
+    typeof input.quoteNumber === "number" && Number.isInteger(input.quoteNumber) && input.quoteNumber > 0
+      ? input.quoteNumber
+      : 1;
+  const quoteRef = `quote-${num}`;
   const header =
     input.source === "assistant"
-      ? "Quoted from assistant message:"
+      ? `Quoted from assistant message (@${quoteRef}):`
       : input.source === "user"
-        ? "Quoted from user message:"
-        : "Quoted from conversation:";
+        ? `Quoted from user message (@${quoteRef}):`
+        : `Quoted from conversation (@${quoteRef}):`;
+  const preview = buildMessageQuoteTitle(cleaned);
   return {
     kind: "agent_attachment",
     attachment: {
       type: "text",
       mimeType: "text/plain",
-      title: buildMessageQuoteTitle(cleaned),
+      title: `Quote #${num} · ${preview}`,
       text: `${header}\n${cleaned}`,
     },
   };
@@ -219,14 +266,134 @@ export function appendMessageQuoteAttachment<T>(
   current: readonly T[],
   next: MessageQuoteAgentAttachment,
 ): T[] {
+  const nextParsed = parseMessageQuoteText(next.attachment.text);
   const duplicate = current.some((candidate) => {
     const rec = asRecord(candidate);
     if (!rec || rec.kind !== "agent_attachment") return false;
     const wire = asRecord(rec.attachment);
-    return wire?.type === "text" && wire.text === next.attachment.text;
+    if (wire?.type !== "text" || typeof wire.text !== "string") return false;
+    if (wire.text === next.attachment.text) return true;
+    if (!nextParsed) return false;
+    const prevParsed = parseMessageQuoteText(wire.text);
+    return Boolean(prevParsed && prevParsed.source === nextParsed.source && prevParsed.body === nextParsed.body);
   });
   if (duplicate) return current as T[];
   return [...current, next as unknown as T];
+}
+
+function parseSinglePromptAttachmentBlock(block: string): WireTextAttachment | null {
+  const trimmed = block.trim();
+  if (!trimmed) return null;
+  const quote = parseMessageQuoteText(trimmed);
+  if (quote) {
+    const preview = buildMessageQuoteTitle(quote.body);
+    const numMatch = quote.quoteRef ? /^quote-(\d+)$/.exec(quote.quoteRef) : null;
+    const title = numMatch ? `Quote #${numMatch[1]} · ${preview}` : preview;
+    return {
+      type: "text",
+      mimeType: "text/plain",
+      title,
+      text: trimmed,
+    };
+  }
+  const wsMatch = WORKSPACE_FILE_BLOCK_RE.exec(trimmed);
+  if (wsMatch?.[1]) {
+    const wsPath = wsMatch[1].trim();
+    if (!wsPath) return null;
+    return {
+      type: "text",
+      mimeType: "text/plain",
+      title: baseNameOf(wsPath),
+      text: trimmed,
+    };
+  }
+  return null;
+}
+
+/**
+ * Parses Paseo's `\n\n`-delimited text attachment blocks (workspace files/folders and message quotes)
+ * from a prompt suffix while preserving multi-paragraph quote bodies containing internal blank lines.
+ */
+export function parsePromptTextAttachmentSuffix(suffix: string): WireTextAttachment[] {
+  const trimmed = suffix.trim();
+  if (!trimmed) return [];
+
+  const starts: number[] = [];
+  PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PROMPT_ATTACHMENT_BOUNDARY_RE.exec(trimmed)) !== null) {
+    const blockStart = match.index + match[0].length;
+    starts.push(blockStart);
+    PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = blockStart + 1;
+  }
+  if (starts.length === 0 || starts[0] !== 0) {
+    return [];
+  }
+
+  const attachments: WireTextAttachment[] = [];
+  for (let i = 0; i < starts.length; i += 1) {
+    const start = starts[i]!;
+    const end = i + 1 < starts.length ? starts[i + 1]! - 2 : trimmed.length;
+    const rawBlock = trimmed.slice(start, end).trim();
+    const parsed = parseSinglePromptAttachmentBlock(rawBlock);
+    if (!parsed) return [];
+    attachments.push(parsed);
+  }
+  return attachments;
+}
+
+/**
+ * Extracts text attachments persisted inside Paseo's `providerPromptText` beyond the clean `displayText`.
+ */
+export function extractPromptTextAttachments(
+  displayText: string,
+  providerPromptText: string | null | undefined,
+): WireTextAttachment[] {
+  if (!providerPromptText) return [];
+  const clean = displayText.trim();
+  const full = providerPromptText.trim();
+  if (!full || full === clean) return [];
+
+  if (!clean) {
+    return parsePromptTextAttachmentSuffix(full);
+  }
+  const prefix = `${clean}\n\n`;
+  if (!full.startsWith(prefix)) return [];
+  return parsePromptTextAttachmentSuffix(full.slice(prefix.length));
+}
+
+/**
+ * Splits trailing flattened Paseo text attachment blocks (`Workspace file:` / `Quoted from ...`)
+ * off a user message string when `providerPromptText` was not separated (e.g. legacy forks/imports).
+ */
+export function splitFlattenedPromptAttachments(rawText: string): {
+  cleanText: string;
+  attachments: WireTextAttachment[];
+} | null {
+  const full = rawText.trim();
+  if (!full) return null;
+
+  PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PROMPT_ATTACHMENT_BOUNDARY_RE.exec(full)) !== null) {
+    const blockStart = match.index + match[0].length;
+    const suffix = full.slice(blockStart);
+    const attachments = parsePromptTextAttachmentSuffix(suffix);
+    if (attachments.length > 0) {
+      return {
+        cleanText: full.slice(0, match.index).trimEnd(),
+        attachments,
+      };
+    }
+    PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = blockStart + 1;
+  }
+  return null;
+}
+
+export function extractWorkspacePathFromAttachment(wire: Record<string, unknown>): string | null {
+  if (wire.type !== "text" || typeof wire.text !== "string") return null;
+  const match = WORKSPACE_FILE_BLOCK_RE.exec(wire.text.trim());
+  return match?.[1]?.trim() || null;
 }
 
 interface RawAttachmentEntry {
@@ -235,6 +402,8 @@ interface RawAttachmentEntry {
   label: string;
   detail: string;
   disambiguationPath?: string;
+  fixedInsertToken?: string;
+  pillTooltip?: string;
   tag?: string;
   icon: AttachmentAutocompleteIcon;
   tone: PillTone;
@@ -244,14 +413,14 @@ interface RawAttachmentEntry {
 function describeWireAgentAttachment(
   wire: Record<string, unknown>,
   num: number,
-  imageCounter: { count: number },
+  counters: { images: number; quotes: number },
   folderPaths: ReadonlySet<string>,
 ): RawAttachmentEntry {
   const wireType = stringOrEmpty(wire.type);
   if (wireType === "uploaded_file") {
     const fileName = stringOrEmpty(wire.fileName) || `File ${num}`;
     const isImg = wire.role === "image";
-    if (isImg) imageCounter.count += 1;
+    if (isImg) counters.images += 1;
     return {
       id: `restored-file:${stringOrEmpty(wire.id) || num}`,
       index: num,
@@ -267,21 +436,39 @@ function describeWireAgentAttachment(
     const text = stringOrEmpty(wire.text);
     const quote = parseMessageQuoteText(text);
     if (quote) {
-      const title = stringOrEmpty(wire.title) || buildMessageQuoteTitle(quote.body);
+      counters.quotes += 1;
+      const quoteRef = quote.quoteRef ?? `quote-${counters.quotes}`;
+      const numMatch = /^quote-(\d+)$/.exec(quoteRef);
+      const quoteNum = numMatch ? numMatch[1]! : String(counters.quotes);
+      const preview = buildMessageQuoteTitle(quote.body);
+      const title = stringOrEmpty(wire.title) || `Quote #${quoteNum} · ${preview}`;
       const subtitle = formatQuoteSubtitle(quote.source);
+      const tooltipPreview = quote.body.replace(/\s+/g, " ").trim().slice(0, 180);
       return {
-        id: `quote:${num}:${title}`,
+        id: `quote:${quoteRef}:${num}`,
         index: num,
         label: title,
         detail: `#${num} · ${subtitle}`,
+        fixedInsertToken: `@${quoteRef}`,
+        pillTooltip: `${subtitle}: ${tooltipPreview}`,
         tag: "Quote",
         icon: "file",
         tone: "quote",
-        searchFields: [title, quote.body.slice(0, 160), "quote", subtitle, quote.source, `#${num}`, String(num)],
+        searchFields: [
+          quoteRef,
+          `quote #${quoteNum}`,
+          title,
+          quote.body.slice(0, 160),
+          "quote",
+          subtitle,
+          quote.source,
+          `#${num}`,
+          String(num),
+        ],
       };
     }
 
-    const wsMatch = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/.exec(text);
+    const wsMatch = WORKSPACE_FILE_BLOCK_RE.exec(text);
     const wsPath = wsMatch?.[1];
     const lineSuffix = wsMatch?.[2] && wsMatch?.[3] ? `:${wsMatch[2]}-${wsMatch[3]}` : "";
     const baseTitle = stringOrEmpty(wire.title) || (wsPath ? baseNameOf(wsPath) : `Text ${num}`);
@@ -348,7 +535,7 @@ function describeWireAgentAttachment(
 function describeAttachment(
   raw: unknown,
   index: number,
-  imageCounter: { count: number },
+  counters: { images: number; quotes: number },
   folderPaths: ReadonlySet<string>,
 ): RawAttachmentEntry | null {
   const rec = asRecord(raw);
@@ -357,12 +544,12 @@ function describeAttachment(
   const num = index + 1;
 
   if (kind === "image") {
-    imageCounter.count += 1;
+    counters.images += 1;
     const meta = asRecord(rec.metadata);
     const fileName = stringOrEmpty(meta?.fileName);
     const mime = stringOrEmpty(meta?.mimeType);
     const subtype = mime.includes("/") ? mime.split("/")[1]?.toUpperCase() : "";
-    const label = fileName || `Image ${imageCounter.count}`;
+    const label = fileName || `Image ${counters.images}`;
     return {
       id: `image:${stringOrEmpty(meta?.id) || num}`,
       index: num,
@@ -371,7 +558,7 @@ function describeAttachment(
       tag: (fileName ? extensionBadge(fileName) : undefined) || subtype || "Image",
       icon: "file",
       tone: "file",
-      searchFields: [label, `image ${imageCounter.count}`, `#${num}`, String(num), mime],
+      searchFields: [label, `image ${counters.images}`, `#${num}`, String(num), mime],
     };
   }
 
@@ -437,7 +624,7 @@ function describeAttachment(
   if (kind === "agent_attachment") {
     const wire = asRecord(rec.attachment);
     if (!wire) return null;
-    return describeWireAgentAttachment(wire, num, imageCounter, folderPaths);
+    return describeWireAgentAttachment(wire, num, counters, folderPaths);
   }
 
   if (
@@ -512,6 +699,7 @@ function describeAttachment(
 function finalizeMentionItems(rawItems: readonly RawAttachmentEntry[]): AttachmentMentionItem[] {
   const labelCounts = new Map<string, number>();
   for (const item of rawItems) {
+    if (item.fixedInsertToken) continue;
     const key = item.label.toLowerCase();
     labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
   }
@@ -525,14 +713,31 @@ function finalizeMentionItems(rawItems: readonly RawAttachmentEntry[]): Attachme
     }
   }
 
+  const fixedTokenCounts = new Map<string, number>();
+  for (const item of rawItems) {
+    if (item.fixedInsertToken) {
+      const key = item.fixedInsertToken.toLowerCase();
+      fixedTokenCounts.set(key, (fixedTokenCounts.get(key) ?? 0) + 1);
+    }
+  }
+
   return rawItems.map((item) => {
-    const hasLabelCollision = (labelCounts.get(item.label.toLowerCase()) ?? 0) > 1;
-    let tokenBase = item.label;
-    if (hasLabelCollision) {
-      const distinctPath =
-        item.disambiguationPath &&
-        (pathCounts.get(item.disambiguationPath.toLowerCase()) ?? 0) === 1;
-      tokenBase = distinctPath ? item.disambiguationPath! : `${item.label} (#${item.index})`;
+    let insertToken: string;
+    if (item.fixedInsertToken) {
+      const collides = (fixedTokenCounts.get(item.fixedInsertToken.toLowerCase()) ?? 0) > 1;
+      insertToken = collides
+        ? formatAtTag(`${item.fixedInsertToken.replace(/^@/, "")} (#${item.index})`)
+        : item.fixedInsertToken;
+    } else {
+      const hasLabelCollision = (labelCounts.get(item.label.toLowerCase()) ?? 0) > 1;
+      let tokenBase = item.label;
+      if (hasLabelCollision) {
+        const distinctPath =
+          item.disambiguationPath &&
+          (pathCounts.get(item.disambiguationPath.toLowerCase()) ?? 0) === 1;
+        tokenBase = distinctPath ? item.disambiguationPath! : `${item.label} (#${item.index})`;
+      }
+      insertToken = formatAtTag(tokenBase);
     }
     return {
       id: item.id,
@@ -542,7 +747,8 @@ function finalizeMentionItems(rawItems: readonly RawAttachmentEntry[]): Attachme
       tag: item.tag,
       icon: item.icon,
       tone: item.tone,
-      insertToken: formatAtTag(tokenBase),
+      insertToken,
+      ...(item.pillTooltip ? { pillTooltip: item.pillTooltip } : {}),
       searchFields: item.searchFields.filter(Boolean),
     };
   });
@@ -552,10 +758,10 @@ export function buildAttachmentMentionItems(
   attachments: readonly unknown[],
   folderPaths: ReadonlySet<string>,
 ): AttachmentMentionItem[] {
-  const imageCounter = { count: 0 };
+  const counters = { images: 0, quotes: 0 };
   const rawItems: RawAttachmentEntry[] = [];
   for (let i = 0; i < attachments.length; i += 1) {
-    const described = describeAttachment(attachments[i], i, imageCounter, folderPaths);
+    const described = describeAttachment(attachments[i], i, counters, folderPaths);
     if (described) rawItems.push(described);
   }
   return finalizeMentionItems(rawItems);
@@ -574,6 +780,7 @@ export function buildComposerPillLookup(
         rawToken,
         displayLabel: stripQuotesFromAtToken(rawToken),
         tone: item.tone,
+        ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
       });
     }
   }
@@ -586,16 +793,16 @@ export function buildSentMessagePillLookup(
   attachments: readonly unknown[],
   folderPaths: ReadonlySet<string>,
 ): Map<string, PillDescriptor> {
-  const imageCounter = { count: 0 };
+  const counters = { images: 0, quotes: 0 };
   const rawItems: RawAttachmentEntry[] = [];
   let idx = 0;
 
   for (const img of images) {
     idx += 1;
-    imageCounter.count += 1;
+    counters.images += 1;
     const rec = asRecord(img);
     const fileName = stringOrEmpty(rec?.fileName);
-    const label = fileName || `Image ${imageCounter.count}`;
+    const label = fileName || `Image ${counters.images}`;
     rawItems.push({
       id: `sent-img:${stringOrEmpty(rec?.id) || idx}`,
       index: idx,
@@ -611,13 +818,14 @@ export function buildSentMessagePillLookup(
     idx += 1;
     const rec = asRecord(att);
     if (!rec) continue;
-    rawItems.push(describeWireAgentAttachment(rec, idx, imageCounter, folderPaths));
+    rawItems.push(describeWireAgentAttachment(rec, idx, counters, folderPaths));
   }
 
   const finalized = finalizeMentionItems(rawItems);
   const map = buildComposerPillLookup(finalized);
 
-  // Also register bare labels (without (#N) disambiguation) in case attachments reordered on wire.
+  // Also register bare labels (without (#N) disambiguation, and legacy quote title tokens)
+  // in case attachments reordered on wire or came from older messages.
   for (const item of finalized) {
     const plainToken = formatAtTag(item.label);
     if (!map.has(plainToken)) {
@@ -625,15 +833,11 @@ export function buildSentMessagePillLookup(
         rawToken: plainToken,
         displayLabel: stripQuotesFromAtToken(plainToken),
         tone: item.tone,
+        ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
       });
     }
   }
   return map;
-}
-
-function isValidBoundaryBeforeAt(text: string, index: number): boolean {
-  if (index <= 0) return true;
-  return !/[\w+]/.test(text[index - 1] ?? "");
 }
 
 function isValidBoundaryAfterToken(text: string, endIndex: number, rawToken: string): boolean {
@@ -651,7 +855,8 @@ function isValidBoundaryAfterToken(text: string, endIndex: number, rawToken: str
 }
 
 function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
-  return aStart <= bEnd && bStart <= aEnd;
+  // Half-open [start, end) overlap so typing `@` immediately before an existing pill keeps it intact.
+  return aStart < bEnd && bStart < aEnd;
 }
 
 function matchQuotedAtToken(text: string, start: number): string | null {
@@ -697,11 +902,8 @@ export function findPillRanges(
     const atIndex = text.indexOf("@", i);
     if (atIndex < 0) break;
 
-    if (!isValidBoundaryBeforeAt(text, atIndex)) {
-      i = atIndex + 1;
-      continue;
-    }
-
+    // Deliberately allow non-whitespace immediately before `@` for already-known attached-item
+    // tokens so typing right before a pill keeps the pill intact instead of collapsing to raw text.
     let matched: PillRange | null = null;
     for (const descriptor of sortedEntries) {
       const token = descriptor.rawToken;
@@ -715,6 +917,7 @@ export function findPillRanges(
         rawToken: token,
         displayLabel: descriptor.displayLabel,
         tone: descriptor.tone,
+        ...(descriptor.tooltip ? { tooltip: descriptor.tooltip } : {}),
       };
       break;
     }
@@ -776,6 +979,7 @@ export function segmentTextWithPills(
       rawToken: range.rawToken,
       displayLabel: range.displayLabel,
       tone: range.tone,
+      ...(range.tooltip ? { tooltip: range.tooltip } : {}),
     });
     cursor = range.end;
   }
@@ -942,9 +1146,10 @@ export function filterAttachmentMentionItems(
     }
   }
 
-  scored.sort((a, b) => a.rank - b.rank || a.item.index - b.item.index);
+  // Tie-break equal-rank matches newest-first before reversing so the above-input popover
+  // displays #1 at the top down to the most recent attachment (#N) at the bottom (selected first).
+  scored.sort((a, b) => a.rank - b.rank || b.item.index - a.item.index);
 
-  // Reverse so rank #1 appears at the bottom nearest the composer input (matching Paseo's Autocomplete).
   return scored.reverse().map(({ item, labelMatches }) => ({
     id: item.id,
     label: item.label,

@@ -25,14 +25,17 @@ import {
   buildComposerPillLookup,
   buildSentMessagePillLookup,
   diffAttachmentMentions,
+  extractWorkspacePathFromAttachment,
   filterAttachmentMentionItems,
   findActiveAtMention,
   formatQuoteSubtitle,
   parseMessageQuoteText,
   segmentTextWithPills,
+  splitFlattenedPromptAttachments,
   type AttachmentAutocompleteOption,
   type AttachmentMentionItem,
   type MentionRange,
+  type MessageQuoteSource,
   type PillDescriptor,
 } from "../shared/mentions";
 import {
@@ -47,9 +50,11 @@ import {
   getQuotedMessageMeta,
   getWorkspaceRoot,
   isAttachedFolder,
+  lookupRecoveredUserMessage,
   registerAttachedFolder,
   registerQuotedMessage,
   rememberWorkspaceRoot,
+  requestAgentMessageAttachments,
   subscribeFolderRegistry,
 } from "./folder-registry";
 import { AttachlyRichComposerInput } from "./rich-editor";
@@ -222,6 +227,8 @@ interface ComposerEditorContextValue {
 interface UserMessageContextValue {
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   hasAttachments: boolean;
+  folderByTitle: ReadonlyMap<string, string>;
+  quoteSourceByTitle: ReadonlyMap<string, MessageQuoteSource>;
 }
 
 const AttachlyPopoverCtx = createContext<PopoverOverride | null>(null);
@@ -819,6 +826,11 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
   function AttachlyUserMessageBridge(rawProps: Record<string, unknown>) {
     const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
       __attachlyOrigType: unknown;
+      itemId?: string;
+      agentId?: string;
+      messageId?: string;
+      message?: string;
+      timestamp?: number;
       images?: readonly unknown[];
       attachments?: readonly unknown[];
       [key: string]: unknown;
@@ -829,31 +841,99 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       getFolderRegistryVersion,
     );
     const images = Array.isArray(rest.images) ? rest.images : [];
-    const attachments = Array.isArray(rest.attachments) ? rest.attachments : [];
+    const propAttachments = Array.isArray(rest.attachments) ? rest.attachments : [];
+    const rawMessage = typeof rest.message === "string" ? rest.message : "";
+    const agentId = typeof rest.agentId === "string" ? rest.agentId : undefined;
 
     useEffect(() => {
-      if (attachments.length > 0) {
-        registerQuotesFromAttachments(attachments);
+      if (propAttachments.length > 0) {
+        registerQuotesFromAttachments(propAttachments);
+      } else if (agentId) {
+        requestAgentMessageAttachments(agentId);
       }
-    }, [attachments]);
+    }, [agentId, propAttachments]);
+
+    const recovered = useMemo(() => {
+      if (propAttachments.length > 0 || folderVersion < 0) return null;
+      const fromDb = lookupRecoveredUserMessage({
+        agentId,
+        itemId: rest.itemId,
+        messageId: rest.messageId,
+        timestamp: rest.timestamp,
+        message: rawMessage,
+      });
+      if (fromDb && fromDb.attachments.length > 0) {
+        return { cleanText: fromDb.cleanText, attachments: fromDb.attachments };
+      }
+      // Immediate synchronous fallback for already-flattened forked/imported messages.
+      if (rawMessage) {
+        const split = splitFlattenedPromptAttachments(rawMessage);
+        if (split && split.attachments.length > 0) {
+          return split;
+        }
+      }
+      return null;
+    }, [agentId, folderVersion, propAttachments.length, rawMessage, rest.itemId, rest.messageId, rest.timestamp]);
+
+    const effectiveAttachments = recovered ? recovered.attachments : propAttachments;
+    const effectiveMessage = recovered ? recovered.cleanText : rawMessage;
+
+    useEffect(() => {
+      if (recovered && recovered.attachments.length > 0) {
+        registerQuotesFromAttachments(recovered.attachments);
+      }
+    }, [recovered]);
+
+    const { folderByTitle, quoteSourceByTitle } = useMemo(() => {
+      const folders = new Map<string, string>();
+      const quotes = new Map<string, MessageQuoteSource>();
+      if (folderVersion < 0) {
+        return { folderByTitle: folders, quoteSourceByTitle: quotes };
+      }
+      for (const att of effectiveAttachments) {
+        const rec = asRecord(att);
+        if (!rec) continue;
+        const title = typeof rec.title === "string" ? rec.title.trim() : "";
+        if (!title) continue;
+        const wsPath = extractWorkspacePathFromAttachment(rec);
+        if (wsPath && (isAttachedFolder(wsPath) || wsPath.endsWith("/"))) {
+          folders.set(title, wsPath);
+          continue;
+        }
+        if (rec.type === "text" && typeof rec.text === "string") {
+          const parsedQuote = parseMessageQuoteText(rec.text);
+          if (parsedQuote) {
+            quotes.set(title, parsedQuote.source);
+          }
+        }
+      }
+      return { folderByTitle: folders, quoteSourceByTitle: quotes };
+    }, [effectiveAttachments, folderVersion]);
 
     const pillLookup = useMemo(
-      () => buildSentMessagePillLookup(images, attachments, getAttachedFolderPaths()),
+      () => buildSentMessagePillLookup(images, effectiveAttachments, getAttachedFolderPaths()),
       // eslint-disable-next-line react-hooks/exhaustive-deps
-      [images, attachments, folderVersion],
+      [images, effectiveAttachments, folderVersion],
     );
 
     const ctxValue = useMemo<UserMessageContextValue>(
       () => ({
         pillLookup,
-        hasAttachments: images.length > 0 || attachments.length > 0,
+        hasAttachments: images.length > 0 || effectiveAttachments.length > 0,
+        folderByTitle,
+        quoteSourceByTitle,
       }),
-      [attachments.length, images.length, pillLookup],
+      [effectiveAttachments.length, folderByTitle, images.length, pillLookup, quoteSourceByTitle],
     );
+
+    const nextProps =
+      recovered && propAttachments.length === 0
+        ? { ...rest, message: effectiveMessage, attachments: effectiveAttachments }
+        : rest;
 
     return origJsx(AttachlyUserMessageCtx.Provider, {
       value: ctxValue,
-      children: renderOrig(OrigType, rest),
+      children: renderOrig(OrigType, nextProps),
     });
   }
 
@@ -879,6 +959,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
           className: `attachly-pill attachly-message-pill attachly-pill--${seg.tone}`,
           "data-attachly-pill": "true",
           "data-tone": seg.tone,
+          ...(seg.tooltip ? { title: seg.tooltip } : {}),
           children: seg.displayLabel,
         },
         `pill-${seg.start}`,
@@ -1207,6 +1288,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       title: string;
       [key: string]: unknown;
     };
+    const msgCtx = useContext(AttachlyUserMessageCtx);
     const folderVersion = useSyncExternalStore(
       subscribeFolderRegistry,
       getFolderRegistryVersion,
@@ -1220,12 +1302,19 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       return origJsx(OrigType, { ...rest, subtitle, icon: folderIcon });
     }
     if (subtitle === "Text" && typeof rest.title === "string") {
-      const quoteMeta = getQuotedMessageMeta(rest.title);
-      if (quoteMeta) {
+      const trimmedTitle = rest.title.trim();
+      const sentFolderPath = msgCtx?.folderByTitle.get(trimmedTitle);
+      if (sentFolderPath) {
+        const folderIcon = origJsx(MutedIcon, { name: "Folder", size: 14 });
+        return origJsx(OrigType, { ...rest, subtitle: sentFolderPath, icon: folderIcon });
+      }
+      const quoteSource =
+        msgCtx?.quoteSourceByTitle.get(trimmedTitle) ?? getQuotedMessageMeta(trimmedTitle)?.source;
+      if (quoteSource) {
         const quoteIcon = origJsx(MutedIcon, { name: "TextQuote", size: 14 });
         return origJsx(OrigType, {
           ...rest,
-          subtitle: formatQuoteSubtitle(quoteMeta.source),
+          subtitle: formatQuoteSubtitle(quoteSource),
           icon: quoteIcon,
         });
       }

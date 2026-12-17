@@ -310,7 +310,8 @@ function domMatchesSegments(
       if (
         child.dataset.raw !== seg.rawToken ||
         child.dataset.tone !== seg.tone ||
-        child.textContent !== seg.displayLabel
+        child.textContent !== seg.displayLabel ||
+        (child.title || undefined) !== (seg.tooltip || undefined)
       ) {
         return false;
       }
@@ -330,6 +331,9 @@ function createPillSpan(seg: Extract<TextSegment, { kind: "pill" }>): HTMLSpanEl
   span.dataset.attachlyPill = "true";
   span.dataset.raw = seg.rawToken;
   span.dataset.tone = seg.tone;
+  if (seg.tooltip) {
+    span.title = seg.tooltip;
+  }
   span.textContent = seg.displayLabel;
   return span;
 }

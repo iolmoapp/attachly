@@ -1,9 +1,15 @@
-import type { MessageQuoteSource } from "../shared/mentions";
+import {
+  parseMessageQuoteText,
+  type MessageQuoteSource,
+  type WireTextAttachment,
+} from "../shared/mentions";
 
 const REGISTRY_KEY = Symbol.for("attachly.folderRegistry.v2");
 const FOLDER_STORAGE_KEY = "attachly.attachedFolders.v1";
 const QUOTE_STORAGE_KEY = "attachly.quotedMessages.v1";
 const MAX_STORED_ENTRIES = 200;
+const AGENT_ATTACHMENT_CACHE_TTL_MS = 15_000;
+const MAX_CACHED_AGENTS = 64;
 
 interface WebStorageLike {
   getItem(key: string): string | null;
@@ -16,6 +22,27 @@ export interface QuotedMessageMeta {
   preview: string;
 }
 
+export interface RecoveredMessageAttachmentsRecord {
+  messageId: string | null;
+  clientMessageId: string | null;
+  providerMessageId: string | null;
+  timestampMs: number | null;
+  displayText: string;
+  cleanText: string;
+  attachments: readonly WireTextAttachment[];
+}
+
+export type AgentMessageAttachmentsFetcher = (agentId: string) => Promise<{
+  records: readonly RecoveredMessageAttachmentsRecord[];
+  folderPaths: readonly string[];
+}>;
+
+interface AgentAttachmentsCacheEntry {
+  records: readonly RecoveredMessageAttachmentsRecord[];
+  fetchedAt: number;
+  inFlight: boolean;
+}
+
 interface AttachlyRegistryState {
   folderPaths: Set<string>;
   quotedMessagesByTitle: Map<string, QuotedMessageMeta>;
@@ -24,6 +51,8 @@ interface AttachlyRegistryState {
   iconUri: string | null;
   listeners: Set<() => void>;
   version: number;
+  messageAttachmentsByAgent?: Map<string, AgentAttachmentsCacheEntry>;
+  messageAttachmentsFetcher?: AgentMessageAttachmentsFetcher | null;
 }
 
 function getPreferredStorage(): WebStorageLike | null {
@@ -228,4 +257,150 @@ export function setAttachlyIconUri(uri: string | null): void {
 
 export function getAttachlyIconUri(): string | null {
   return getState().iconUri;
+}
+
+function getAgentAttachmentsCache(): Map<string, AgentAttachmentsCacheEntry> {
+  const state = getState();
+  if (!state.messageAttachmentsByAgent) {
+    state.messageAttachmentsByAgent = new Map();
+  }
+  return state.messageAttachmentsByAgent;
+}
+
+export function setAgentMessageAttachmentsFetcher(
+  fetcher: AgentMessageAttachmentsFetcher | null,
+): void {
+  getState().messageAttachmentsFetcher = fetcher;
+}
+
+function normalizeLookupText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+export function requestAgentMessageAttachments(agentId: string | null | undefined): void {
+  if (!agentId) return;
+  const fetcher = getState().messageAttachmentsFetcher;
+  if (!fetcher) return;
+
+  const cache = getAgentAttachmentsCache();
+  const existing = cache.get(agentId);
+  const now = Date.now();
+  if (existing && (existing.inFlight || now - existing.fetchedAt < AGENT_ATTACHMENT_CACHE_TTL_MS)) {
+    return;
+  }
+
+  if (cache.size >= MAX_CACHED_AGENTS && !existing) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+
+  const entry: AgentAttachmentsCacheEntry = {
+    records: existing?.records ?? [],
+    fetchedAt: existing?.fetchedAt ?? 0,
+    inFlight: true,
+  };
+  cache.set(agentId, entry);
+
+  void fetcher(agentId)
+    .then((result) => {
+      const state = getState();
+      let metaChanged = false;
+      for (const folderPath of result.folderPaths) {
+        const trimmed = folderPath.trim();
+        if (trimmed && !state.folderPaths.has(trimmed)) {
+          state.folderPaths.add(trimmed);
+          metaChanged = true;
+        }
+      }
+      if (metaChanged) {
+        persistFolders(state.folderPaths);
+      }
+
+      let quotesChanged = false;
+      for (const rec of result.records) {
+        for (const att of rec.attachments) {
+          const parsed = parseMessageQuoteText(att.text);
+          if (!parsed || !att.title.trim()) continue;
+          const title = att.title.trim();
+          const prev = state.quotedMessagesByTitle.get(title);
+          const preview = parsed.body.slice(0, 240);
+          if (!prev || prev.source !== parsed.source || prev.preview !== preview) {
+            state.quotedMessagesByTitle.set(title, {
+              title,
+              source: parsed.source,
+              preview,
+            });
+            quotesChanged = true;
+          }
+        }
+      }
+      if (quotesChanged) {
+        persistQuotes(state.quotedMessagesByTitle);
+      }
+
+      cache.set(agentId, {
+        records: result.records,
+        fetchedAt: Date.now(),
+        inFlight: false,
+      });
+      if (result.records.length > 0 || metaChanged || quotesChanged) {
+        emit();
+      }
+    })
+    .catch(() => {
+      cache.set(agentId, {
+        records: existing?.records ?? [],
+        fetchedAt: Date.now(),
+        inFlight: false,
+      });
+    });
+}
+
+export function lookupRecoveredUserMessage(input: {
+  agentId?: string;
+  itemId?: string;
+  messageId?: string;
+  timestamp?: number;
+  message: string;
+}): RecoveredMessageAttachmentsRecord | null {
+  if (!input.agentId) return null;
+  const entry = getAgentAttachmentsCache().get(input.agentId);
+  if (!entry || entry.records.length === 0) return null;
+
+  const ids = [input.messageId, input.itemId].filter(
+    (v): v is string => typeof v === "string" && v.length > 0,
+  );
+  if (ids.length > 0) {
+    for (const rec of entry.records) {
+      if (
+        (rec.messageId && ids.includes(rec.messageId)) ||
+        (rec.clientMessageId && ids.includes(rec.clientMessageId)) ||
+        (rec.providerMessageId && ids.includes(rec.providerMessageId))
+      ) {
+        return rec;
+      }
+    }
+  }
+
+  const normMsg = normalizeLookupText(input.message);
+  if (typeof input.timestamp === "number" && Number.isFinite(input.timestamp)) {
+    const byTs = entry.records.find(
+      (rec) =>
+        rec.timestampMs !== null &&
+        Math.abs(rec.timestampMs - input.timestamp!) <= 2000 &&
+        (normalizeLookupText(rec.displayText) === normMsg ||
+          normalizeLookupText(rec.cleanText) === normMsg),
+    );
+    if (byTs) return byTs;
+  }
+
+  if (normMsg.length > 0) {
+    const matches = entry.records.filter(
+      (rec) =>
+        normalizeLookupText(rec.displayText) === normMsg ||
+        normalizeLookupText(rec.cleanText) === normMsg,
+    );
+    if (matches.length === 1) return matches[0]!;
+  }
+  return null;
 }

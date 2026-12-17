@@ -1,8 +1,8 @@
 {
   "name": "attachly",
   "private": true,
-  "version": "0.2.1",
-  "description": "Tag already-attached files with @ and neutral grey inline pills in the composer, quote selected message text with Add to chat, and attach folders by full path via right-click or drag-and-drop from the native Files tab.",
+  "version": "0.3.0",
+  "description": "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N refs), quote selected message text with Add to chat, attach folders by full path, and preserve folder/quote attachments across reloads and forks.",
   "license": "MIT",
   "repository": {
     "type": "git",

@@ -6,14 +6,14 @@ import {
 import {
   appendMessageQuoteAttachment,
   buildMessageQuoteAttachment,
-  type MessageQuoteAgentAttachment,
+  nextMessageQuoteNumber,
   type MessageQuoteSource,
 } from "../shared/mentions";
 import { registerQuotedMessage } from "./folder-registry";
 
 interface ComposerTarget {
   inputElement: HTMLElement;
-  addQuoteAttachment: (attachment: MessageQuoteAgentAttachment) => void;
+  addQuoteSelection: (input: { text: string; source: MessageQuoteSource }) => void;
 }
 
 interface ActiveQuoteSelection {
@@ -113,10 +113,25 @@ function collectComposerTargets(root: ParentNode): ComposerTarget[] {
     if (!composer) continue;
     targets.push({
       inputElement: el,
-      addQuoteAttachment: (attachment) => {
-        composer.onChangeAttachments((prev) =>
-          appendMessageQuoteAttachment(Array.isArray(prev) ? prev : [], attachment),
-        );
+      addQuoteSelection: ({ text, source }) => {
+        composer.onChangeAttachments((prev) => {
+          const list = Array.isArray(prev) ? prev : [];
+          const attachment = buildMessageQuoteAttachment({
+            text,
+            source,
+            quoteNumber: nextMessageQuoteNumber(list),
+          });
+          if (!attachment) return list;
+          const next = appendMessageQuoteAttachment(list, attachment);
+          if (next !== list) {
+            registerQuotedMessage({
+              title: attachment.attachment.title,
+              source,
+              preview: text,
+            });
+          }
+          return next;
+        });
       },
     });
   }
@@ -364,18 +379,10 @@ export function installSelectionQuoteController(): () => void {
         hidePopover();
         return;
       }
-      const attachment = buildMessageQuoteAttachment({
+      target.addQuoteSelection({
         text: current.text,
         source: current.source,
       });
-      if (attachment) {
-        registerQuotedMessage({
-          title: attachment.attachment.title,
-          source: current.source,
-          preview: current.text,
-        });
-        target.addQuoteAttachment(attachment);
-      }
       try {
         window.getSelection()?.removeAllRanges();
       } catch {

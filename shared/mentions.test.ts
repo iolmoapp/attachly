@@ -13,12 +13,16 @@ import {
   computePillBackspaceDeletion,
   computePillForwardDelete,
   diffAttachmentMentions,
+  extractPromptTextAttachments,
   filterAttachmentMentionItems,
   findActiveAtMention,
   findPillRanges,
   hasActiveSlashCommand,
+  nextMessageQuoteNumber,
   parseMessageQuoteText,
+  parsePromptTextAttachmentSuffix,
   segmentTextWithPills,
+  splitFlattenedPromptAttachments,
 } from "./mentions.ts";
 
 test("findActiveAtMention detects @ at start and mid-sentence while ignoring emails", () => {
@@ -85,7 +89,7 @@ test("buildAttachmentMentionItems handles mixed attachments, folders, and name c
   assert.equal(items[5]?.insertToken, "@.github");
 });
 
-test("filterAttachmentMentionItems orders best match last for above-input popover and highlights matches", () => {
+test("filterAttachmentMentionItems lists #1 at top down to newest at bottom and keeps best query match last", () => {
   const items = buildAttachmentMentionItems(
     [
       { kind: "file", attachment: { id: "1", fileName: "budget.csv", mimeType: "text/csv" } },
@@ -95,14 +99,15 @@ test("filterAttachmentMentionItems orders best match last for above-input popove
     new Set(),
   );
 
+  // Empty query lists #1 -> #2 -> #3 top-to-bottom so the newest attachment sits closest to the composer.
   const empty = filterAttachmentMentionItems(items, "");
   assert.deepEqual(
     empty.map((o) => o.label),
-    ["pre-report.pdf", "report.pdf", "budget.csv"],
+    ["budget.csv", "report.pdf", "pre-report.pdf"],
   );
 
   const filtered = filterAttachmentMentionItems(items, "rep");
-  // Prefix match "report.pdf" ranks ahead of substring "pre-report.pdf", so it appears last (closest to input).
+  // Prefix match "report.pdf" still ranks ahead of substring "pre-report.pdf", so it appears last (closest to input).
   assert.deepEqual(
     filtered.map((o) => o.label),
     ["pre-report.pdf", "report.pdf"],
@@ -138,11 +143,12 @@ test("applyAttachmentTagReplacement inserts tag with single trailing space and a
   assert.equal(resultEnd.cursor, resultEnd.text.length);
 });
 
-test("findPillRanges & segmentTextWithPills render unquoted display labels, tones, and respect boundaries", () => {
+test("findPillRanges & segmentTextWithPills render concise quote refs, tones, and keep pills intact when typing before @", () => {
   const folders = new Set(["/repo/.github"]);
   const quote = buildMessageQuoteAttachment({
     text: "Backspacing after the pill should delete the whole pill",
     source: "user",
+    quoteNumber: 1,
   })!;
   const items = buildAttachmentMentionItems(
     [
@@ -158,10 +164,11 @@ test("findPillRanges & segmentTextWithPills render unquoted display labels, tone
   );
   const lookup = buildComposerPillLookup(items);
 
+  // Quotes use compact @quote-1 reference tokens instead of repeating quoted text.
+  assert.equal(items[3]?.insertToken, "@quote-1");
+
   const text =
-    'Compare @report.pdf & @"Screenshot 2026-12-16 alle 16.59.44.png" in @.github. Also check ' +
-    quote.attachment.title.replace(/^/, '@"').replace(/$/, '"') +
-    " and user@report.pdf";
+    'Compare @report.pdf & s@"Screenshot 2026-12-16 alle 16.59.44.png" in @.github. Also check @quote-1 and user@example.com';
   const segments = segmentTextWithPills(text, lookup);
   const pills = segments.filter((s) => s.kind === "pill");
 
@@ -172,9 +179,25 @@ test("findPillRanges & segmentTextWithPills render unquoted display labels, tone
       { displayLabel: "@report.pdf", tone: "file" },
       { displayLabel: "@Screenshot 2026-12-16 alle 16.59.44.png", tone: "file" },
       { displayLabel: "@.github", tone: "directory" },
-      { displayLabel: `@${quote.attachment.title}`, tone: "quote" },
+      { displayLabel: "@quote-1", tone: "quote" },
     ],
   );
+  assert.ok(pills[3]?.tooltip?.includes("User quote:"));
+
+  // Typing immediately before an unquoted pill or typing `@` right before an existing pill keeps it intact.
+  const adjacentTyped = findPillRanges("ing s@quote-1", lookup);
+  assert.equal(adjacentTyped.length, 1);
+  assert.equal(adjacentTyped[0]?.displayLabel, "@quote-1");
+
+  const activeBeforePill = findActiveAtMention('ing @@"Screenshot 2026-12-16 alle 16.59.44.png"', 5);
+  assert.deepEqual(activeBeforePill, { start: 4, end: 5, query: "" });
+  const pillsWithLeadingAt = findPillRanges(
+    'ing @@"Screenshot 2026-12-16 alle 16.59.44.png"',
+    lookup,
+    { activeMention: activeBeforePill },
+  );
+  assert.equal(pillsWithLeadingAt.length, 1);
+  assert.equal(pillsWithLeadingAt[0]?.displayLabel, "@Screenshot 2026-12-16 alle 16.59.44.png");
 
   // Active mention being typed at cursor is excluded from pillification.
   const active = findActiveAtMention("See @report.pdf", 15);
@@ -245,50 +268,97 @@ test("computePillBackspaceDeletion, forward delete, and arrow skipping treat pil
   );
 });
 
-test("message quote attachment helpers build, parse, deduplicate, and match sent-message pills", () => {
+test("message quote attachment helpers build concise numbered refs, deduplicate, parse multi-paragraph suffixes, and match sent-message pills", () => {
   const title = buildMessageQuoteTitle('  First   line\nwith "quotes" and a longer explanation for truncation  ');
-  assert.ok(title.length <= 36);
+  assert.ok(title.length <= 28);
   assert.ok(!title.includes('"'));
   assert.ok(title.endsWith("…"));
 
-  const att = buildMessageQuoteAttachment({
+  const att1 = buildMessageQuoteAttachment({
     text: "Use exponential backoff with jitter for retries.",
     source: "assistant",
+    quoteNumber: nextMessageQuoteNumber([]),
   })!;
-  assert.equal(att.kind, "agent_attachment");
-  assert.equal(att.attachment.type, "text");
-  assert.equal(att.attachment.mimeType, "text/plain");
-  assert.deepEqual(parseMessageQuoteText(att.attachment.text), {
+  assert.equal(att1.kind, "agent_attachment");
+  assert.equal(att1.attachment.type, "text");
+  assert.equal(att1.attachment.mimeType, "text/plain");
+  assert.ok(att1.attachment.title.startsWith("Quote #1 · "));
+  assert.deepEqual(parseMessageQuoteText(att1.attachment.text), {
     source: "assistant",
     body: "Use exponential backoff with jitter for retries.",
+    quoteRef: "quote-1",
   });
 
-  // Deduplication prevents adding the same quote twice.
-  const once = appendMessageQuoteAttachment([], att);
-  const twice = appendMessageQuoteAttachment(once, att);
+  // Deduplication prevents adding the same quote twice even if a new quote number is proposed.
+  const once = appendMessageQuoteAttachment([], att1);
+  const dupAttempt = buildMessageQuoteAttachment({
+    text: "Use exponential backoff with jitter for retries.",
+    source: "assistant",
+    quoteNumber: nextMessageQuoteNumber(once),
+  })!;
+  const twice = appendMessageQuoteAttachment(once, dupAttempt);
   assert.equal(once.length, 1);
   assert.equal(twice.length, 1);
 
-  // Sent message lookup resolves image, folder, quote tones, and falls back for quoted @ mentions.
+  // Adding a second distinct quote increments cleanly to @quote-2.
+  const att2 = buildMessageQuoteAttachment({
+    text: "Cap each batch at 4 concurrent uploads.",
+    source: "user",
+    quoteNumber: nextMessageQuoteNumber(once),
+  })!;
+  const both = appendMessageQuoteAttachment(once, att2);
+  assert.equal(both.length, 2);
+  assert.equal(parseMessageQuoteText(att2.attachment.text)?.quoteRef, "quote-2");
+
+  // Legacy quotes without (@quote-N) still parse cleanly.
+  assert.deepEqual(parseMessageQuoteText("Quoted from assistant message:\nHi! I'm ready to help."), {
+    source: "assistant",
+    body: "Hi! I'm ready to help.",
+    quoteRef: null,
+  });
+
+  // Sent message lookup resolves image, folder, concise @quote-1/@quote-2, and legacy quote pills.
   const sentLookup = buildSentMessagePillLookup(
     [{ id: "img1", fileName: "shot 1.png" }],
     [
       { type: "text", mimeType: "text/plain", title: ".github", text: "Workspace file: /repo/.github" },
-      att.attachment,
+      att1.attachment,
+      att2.attachment,
     ],
     new Set(["/repo/.github"]),
   );
-  const sentText = `See @"shot 1.png", @.github, @"${att.attachment.title}", and @"fallback image.png"`;
+  const sentText = `See @"shot 1.png", @.github, @quote-1, @quote-2, and @"fallback image.png"`;
   const sentPills = findPillRanges(sentText, sentLookup, { fallbackQuotedMentions: true });
   assert.deepEqual(
     sentPills.map((p) => ({ display: p.displayLabel, tone: p.tone })),
     [
       { display: "@shot 1.png", tone: "file" },
       { display: "@.github", tone: "directory" },
-      { display: `@${att.attachment.title}`, tone: "quote" },
+      { display: "@quote-1", tone: "quote" },
+      { display: "@quote-2", tone: "quote" },
       { display: "@fallback image.png", tone: "file" },
     ],
   );
+
+  // Prompt attachment extraction preserves multi-paragraph quotes and workspace folder blocks.
+  const providerPrompt =
+    "Fix @quote-1\n\n" +
+    "Quoted from assistant message (@quote-1):\nParagraph one\n\nParagraph two\n\n" +
+    "Workspace file: /tmp/opencode";
+  const extracted = extractPromptTextAttachments("Fix @quote-1", providerPrompt);
+  assert.equal(extracted.length, 2);
+  assert.equal(parseMessageQuoteText(extracted[0]!.text)?.body, "Paragraph one\n\nParagraph two");
+  assert.equal(extracted[1]!.title, "opencode");
+  assert.equal(extracted[1]!.text, "Workspace file: /tmp/opencode");
+
+  // Flattened message splitting recovers clean text and attachments from legacy forked rows.
+  const split = splitFlattenedPromptAttachments(
+    'test @"Hi! I\'m ready to help."\n\nQuoted from assistant message:\nHi! I\'m ready to help.',
+  );
+  assert.ok(split);
+  assert.equal(split.cleanText, 'test @"Hi! I\'m ready to help."');
+  assert.equal(split.attachments.length, 1);
+  assert.equal(parsePromptTextAttachmentSuffix("Workspace file: /tmp/opencode").length, 1);
 });
 
 test("diffAttachmentMentions & applyAttachmentRemovalToText remove all tag pills for a deleted attachment", () => {
@@ -381,14 +451,14 @@ test("diffAttachmentMentions & applyAttachmentRemovalToText remove all tag pills
     nextAttachments: nextAfterFolderQuote,
     nextItems: nextItemsAfterFQ,
   });
-  const multiLine = `Line 1\n@.github\nCheck @"${quote.attachment.title}" and foo@.github`;
+  const multiLine = "Line 1\n@.github\nCheck @quote-1 and foo@example.com";
   const resFQ = applyAttachmentRemovalToText({
     text: multiLine,
     prevItems,
     removedTokens: diffFQ.removedTokens,
     renamedTokens: diffFQ.renamedTokens,
   });
-  assert.equal(resFQ.text, "Line 1\n\nCheck and foo@.github");
+  assert.equal(resFQ.text, "Line 1\n\nCheck and foo@example.com");
 });
 
 test("deleting a colliding duplicate removes its pill and re-indexes surviving pills in one pass", () => {

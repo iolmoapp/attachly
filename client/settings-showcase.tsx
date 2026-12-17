@@ -7,12 +7,12 @@ import { getListingAssetsRpc } from "../shared/contracts";
 import { setAttachlyIconUri } from "./folder-registry";
 
 const FEATURE_BADGES = [
-  { label: "@ Attached Items", detail: "Replaces native @ directory lookup" },
-  { label: "Inline Grey Pills", detail: "Atomic pills in composer & sent bubbles" },
-  { label: "Select Text → Add to Chat", detail: "Quote any message text as an attached chip" },
-  { label: "Folder Add & Drag", detail: "Right-click or drag folders from Files tab" },
+  { label: "@ Attached Items", detail: "Lists #1 to newest at bottom, replacing native @ dir lookup" },
+  { label: "Inline Grey Pills", detail: "Atomic pills that stay intact even when typing before @" },
+  { label: "Concise @quote-N Refs", detail: "Highlight → Add to chat, tag quotes without duplicating text" },
+  { label: "Fork & Reload Recovery", detail: "Keeps folder and quote chips intact on sent & forked messages" },
+  { label: "Folder Add & Drag", detail: "Right-click or drag folders from Files tab (full path only)" },
   { label: "Smart Disambiguation", detail: "Auto-qualifies duplicate names (#1, #2 or path)" },
-  { label: "Full Path Only", detail: "Zero folder contents dumped into prompt" },
 ] as const;
 
 export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {

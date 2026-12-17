@@ -19,3 +19,31 @@ export const getListingAssetsRpc = defineRpc({
     description: z.string(),
   }),
 });
+
+export const wireTextAttachmentSchema = z.object({
+  type: z.literal("text"),
+  mimeType: z.literal("text/plain"),
+  title: z.string(),
+  text: z.string(),
+});
+
+export const recoveredMessageAttachmentsRecordSchema = z.object({
+  messageId: z.string().nullable(),
+  clientMessageId: z.string().nullable(),
+  providerMessageId: z.string().nullable(),
+  timestampMs: z.number().nullable(),
+  displayText: z.string(),
+  cleanText: z.string(),
+  attachments: z.array(wireTextAttachmentSchema),
+});
+
+export const getAgentMessageAttachmentsRpc = defineRpc({
+  name: "attachly.message_attachments",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    records: z.array(recoveredMessageAttachmentsRecordSchema),
+    folderPaths: z.array(z.string()),
+  }),
+});
