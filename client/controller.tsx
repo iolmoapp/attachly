@@ -19,16 +19,19 @@ import { Platform, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import {
+  applyAttachmentRemovalToText,
   applyAttachmentTagReplacement,
   buildAttachmentMentionItems,
   buildComposerPillLookup,
   buildSentMessagePillLookup,
+  diffAttachmentMentions,
   filterAttachmentMentionItems,
   findActiveAtMention,
   formatQuoteSubtitle,
   parseMessageQuoteText,
   segmentTextWithPills,
   type AttachmentAutocompleteOption,
+  type AttachmentMentionItem,
   type MentionRange,
   type PillDescriptor,
 } from "../shared/mentions";
@@ -506,7 +509,12 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       text: ComposerTextSource;
       cursor: CursorStoreLike;
       recall: RecallLike;
-      configuration: { setUserInput: (next: string) => void };
+      configuration: {
+        setUserInput: (next: string) => void;
+        serverId?: string;
+        agentId?: string;
+        draft?: unknown;
+      };
       inputRef: { current: MessageInputRefLike | null };
       show: boolean;
       children?: ReactNode;
@@ -545,6 +553,73 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       [rawAttachments, folderVersion],
     );
     const pillLookup = useMemo(() => buildComposerPillLookup(mentionItems), [mentionItems]);
+
+    const draftRec = asRecord(configuration.draft);
+    const draftScope =
+      typeof draftRec?.id === "string"
+        ? draftRec.id
+        : typeof configuration.draft === "string"
+          ? configuration.draft
+          : "";
+    const composerScopeKey = `${configuration.serverId ?? ""}:${configuration.agentId ?? ""}:${draftScope}`;
+
+    const prevAttachmentSnapshotRef = useRef<{
+      scopeKey: string;
+      rawAttachments: readonly unknown[];
+      mentionItems: readonly AttachmentMentionItem[];
+    } | null>(null);
+
+    // Synchronously strip inline tag pills when their attachment is deleted (before paint, zero flicker).
+    useLayoutEffect(() => {
+      const prev = prevAttachmentSnapshotRef.current;
+      prevAttachmentSnapshotRef.current = {
+        scopeKey: composerScopeKey,
+        rawAttachments,
+        mentionItems,
+      };
+      if (!prev || prev.scopeKey !== composerScopeKey || prev.mentionItems.length === 0) {
+        return;
+      }
+      if (prev.rawAttachments === rawAttachments) {
+        return;
+      }
+
+      const diff = diffAttachmentMentions({
+        prevAttachments: prev.rawAttachments,
+        prevItems: prev.mentionItems,
+        nextAttachments: rawAttachments,
+        nextItems: mentionItems,
+      });
+      if (diff.removedTokens.size === 0 && diff.renamedTokens.size === 0) {
+        return;
+      }
+
+      const live = inputRef?.current?.getInputSnapshot?.() ?? {
+        text: text.getSnapshot(),
+        selection: { start: cursor.getState(), end: cursor.getState() },
+      };
+      if (!live.text) {
+        return;
+      }
+
+      const result = applyAttachmentRemovalToText({
+        text: live.text,
+        selection: live.selection,
+        prevItems: prev.mentionItems,
+        removedTokens: diff.removedTokens,
+        renamedTokens: diff.renamedTokens,
+      });
+      if (!result.changed) {
+        return;
+      }
+
+      lastInsertedPillEndRef.current = null;
+      if (typeof inputRef?.current?.replaceText === "function") {
+        inputRef.current.replaceText(result.text, result.selection);
+      } else {
+        configuration.setUserInput(result.text);
+      }
+    }, [composerScopeKey, configuration, cursor, inputRef, mentionItems, rawAttachments, text]);
 
     const options = useMemo(
       () => (activeMention ? filterAttachmentMentionItems(mentionItems, activeMention.query) : []),

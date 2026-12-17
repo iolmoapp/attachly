@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   appendMessageQuoteAttachment,
+  applyAttachmentRemovalToText,
   applyAttachmentTagReplacement,
   buildAttachmentMentionItems,
   buildComposerPillLookup,
@@ -11,6 +12,7 @@ import {
   computePillArrowTarget,
   computePillBackspaceDeletion,
   computePillForwardDelete,
+  diffAttachmentMentions,
   filterAttachmentMentionItems,
   findActiveAtMention,
   findPillRanges,
@@ -287,4 +289,147 @@ test("message quote attachment helpers build, parse, deduplicate, and match sent
       { display: "@fallback image.png", tone: "file" },
     ],
   );
+});
+
+test("diffAttachmentMentions & applyAttachmentRemovalToText remove all tag pills for a deleted attachment", () => {
+  const img = {
+    kind: "image",
+    metadata: { id: "img-1", mimeType: "image/png", fileName: "image.png" },
+  };
+  const shot = {
+    kind: "image",
+    metadata: { id: "img-2", mimeType: "image/png", fileName: "Screenshot 2026-12-16 alle 15.30.12.png" },
+  };
+  const folder = {
+    kind: "workspace_file",
+    path: "/repo/.github",
+    selection: { kind: "whole_file" },
+  };
+  const quote = buildMessageQuoteAttachment({
+    text: "Keep retries bounded with jitter",
+    source: "assistant",
+  })!;
+  const folders = new Set(["/repo/.github"]);
+
+  const prevAttachments = [img, shot, folder, quote];
+  const prevItems = buildAttachmentMentionItems(prevAttachments, folders);
+
+  // 1. Removing an image strips all occurrences (start, middle, end, before punctuation) while preserving other pills.
+  const nextAfterImg = [shot, folder, quote];
+  const nextItemsAfterImg = buildAttachmentMentionItems(nextAfterImg, folders);
+  const diffImg = diffAttachmentMentions({
+    prevAttachments,
+    prevItems,
+    nextAttachments: nextAfterImg,
+    nextItems: nextItemsAfterImg,
+  });
+  assert.deepEqual(Array.from(diffImg.removedTokens), ["@image.png"]);
+  assert.equal(diffImg.renamedTokens.size, 0);
+
+  const midText =
+    '@image.png compare @image.png and @"Screenshot 2026-12-16 alle 15.30.12.png" with @image.png, plus @image.png';
+  const res1 = applyAttachmentRemovalToText({
+    text: midText,
+    selection: { start: midText.length, end: midText.length },
+    prevItems,
+    removedTokens: diffImg.removedTokens,
+    renamedTokens: diffImg.renamedTokens,
+  });
+  assert.equal(res1.changed, true);
+  assert.equal(
+    res1.text,
+    'compare and @"Screenshot 2026-12-16 alle 15.30.12.png" with, plus',
+  );
+  assert.deepEqual(res1.selection, { start: res1.text.length, end: res1.text.length });
+
+  // 2. Removing the only tagged attachment clears pill + auto-inserted trailing space completely.
+  const onlyPrev = [shot];
+  const onlyPrevItems = buildAttachmentMentionItems(onlyPrev, folders);
+  const diffOnly = diffAttachmentMentions({
+    prevAttachments: onlyPrev,
+    prevItems: onlyPrevItems,
+    nextAttachments: [],
+    nextItems: [],
+  });
+  const resOnly = applyAttachmentRemovalToText({
+    text: '@"Screenshot 2026-12-16 alle 15.30.12.png" @"Screenshot 2026-12-16 alle 15.30.12.png" ',
+    prevItems: onlyPrevItems,
+    removedTokens: diffOnly.removedTokens,
+    renamedTokens: diffOnly.renamedTokens,
+  });
+  assert.equal(resOnly.text, "");
+  assert.deepEqual(resOnly.selection, { start: 0, end: 0 });
+
+  // 3. Consecutive pills before end of text or punctuation collapse cleanly with accurate cursor mapping.
+  const tripleText = "See @image.png @image.png @image.png.";
+  const resTriple = applyAttachmentRemovalToText({
+    text: tripleText,
+    selection: { start: tripleText.length, end: tripleText.length },
+    prevItems,
+    removedTokens: diffImg.removedTokens,
+    renamedTokens: diffImg.renamedTokens,
+  });
+  assert.equal(resTriple.text, "See.");
+  assert.deepEqual(resTriple.selection, { start: 4, end: 4 });
+
+  // 4. Removing a quoted attachment & folder leaves newlines and unrelated email addresses intact.
+  const nextAfterFolderQuote = [img, shot];
+  const nextItemsAfterFQ = buildAttachmentMentionItems(nextAfterFolderQuote, folders);
+  const diffFQ = diffAttachmentMentions({
+    prevAttachments,
+    prevItems,
+    nextAttachments: nextAfterFolderQuote,
+    nextItems: nextItemsAfterFQ,
+  });
+  const multiLine = `Line 1\n@.github\nCheck @"${quote.attachment.title}" and foo@.github`;
+  const resFQ = applyAttachmentRemovalToText({
+    text: multiLine,
+    prevItems,
+    removedTokens: diffFQ.removedTokens,
+    renamedTokens: diffFQ.renamedTokens,
+  });
+  assert.equal(resFQ.text, "Line 1\n\nCheck and foo@.github");
+});
+
+test("deleting a colliding duplicate removes its pill and re-indexes surviving pills in one pass", () => {
+  const s1 = { kind: "image", metadata: { id: "s1", mimeType: "image/png", fileName: "shot.png" } };
+  const s2 = { kind: "image", metadata: { id: "s2", mimeType: "image/png", fileName: "shot.png" } };
+  const s3 = { kind: "image", metadata: { id: "s3", mimeType: "image/png", fileName: "shot.png" } };
+
+  // Three colliding images: deleting #2 removes @"shot.png (#2)" and shifts #3 -> #2 without deleting it.
+  const prev3 = [s1, s2, s3];
+  const prevItems3 = buildAttachmentMentionItems(prev3, new Set());
+  const next2 = [s1, s3];
+  const nextItems2 = buildAttachmentMentionItems(next2, new Set());
+  const diff3to2 = diffAttachmentMentions({
+    prevAttachments: prev3,
+    prevItems: prevItems3,
+    nextAttachments: next2,
+    nextItems: nextItems2,
+  });
+
+  const res3to2 = applyAttachmentRemovalToText({
+    text: 'Compare @"shot.png (#1)", @"shot.png (#2)", and @"shot.png (#3)"',
+    prevItems: prevItems3,
+    removedTokens: diff3to2.removedTokens,
+    renamedTokens: diff3to2.renamedTokens,
+  });
+  assert.equal(res3to2.text, 'Compare @"shot.png (#1)",, and @"shot.png (#2)"');
+
+  // Two colliding images: deleting #1 removes @"shot.png (#1)" and collapses #2 back to @shot.png.
+  const next1 = [s3];
+  const nextItems1 = buildAttachmentMentionItems(next1, new Set());
+  const diff2to1 = diffAttachmentMentions({
+    prevAttachments: next2,
+    prevItems: nextItems2,
+    nextAttachments: next1,
+    nextItems: nextItems1,
+  });
+  const res2to1 = applyAttachmentRemovalToText({
+    text: 'Use @"shot.png (#1)" vs @"shot.png (#2)"',
+    prevItems: nextItems2,
+    removedTokens: diff2to1.removedTokens,
+    renamedTokens: diff2to1.renamedTokens,
+  });
+  assert.equal(res2to1.text, "Use vs @shot.png");
 });

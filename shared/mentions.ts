@@ -969,3 +969,287 @@ export function applyAttachmentTagReplacement(input: {
   const cursor = input.mention.start + input.insertToken.length + 1;
   return { text: nextText, cursor };
 }
+
+function attachmentIdentityKey(raw: unknown, item: AttachmentMentionItem): string {
+  const rec = asRecord(raw);
+  if (!rec) return `item:${item.label}:${item.tone}`;
+  const kind = stringOrEmpty(rec.kind);
+  if (kind === "image") {
+    const meta = asRecord(rec.metadata);
+    const id = stringOrEmpty(meta?.id);
+    if (id) return `image:${id}`;
+    return `image:${stringOrEmpty(meta?.fileName)}:${stringOrEmpty(meta?.mimeType)}`;
+  }
+  if (kind === "file") {
+    const att = asRecord(rec.attachment);
+    const id = stringOrEmpty(att?.id);
+    if (id) return `file:${id}`;
+    return `file:${stringOrEmpty(att?.fileName)}:${stringOrEmpty(att?.path)}`;
+  }
+  if (kind === "workspace_file") {
+    const sel = asRecord(rec.selection);
+    const selKey =
+      sel?.kind === "line_range" && typeof sel.startLine === "number" && typeof sel.endLine === "number"
+        ? `:${sel.startLine}-${sel.endLine}`
+        : "";
+    return `workspace:${stringOrEmpty(rec.path)}${selKey}`;
+  }
+  if (kind === "plugin_resource") {
+    const inner = asRecord(rec.item);
+    return `plugin:${stringOrEmpty(rec.pluginId)}:${stringOrEmpty(rec.sourceId)}:${stringOrEmpty(inner?.id) || item.label}`;
+  }
+  if (kind === "agent_attachment") {
+    const wire = asRecord(rec.attachment);
+    if (!wire) return `agent:${item.label}`;
+    const wireType = stringOrEmpty(wire.type);
+    if (wireType === "uploaded_file") {
+      return `wire-file:${stringOrEmpty(wire.id) || stringOrEmpty(wire.fileName)}`;
+    }
+    if (wireType === "text") {
+      return `wire-text:${stringOrEmpty(wire.title)}:${stringOrEmpty(wire.text)}`;
+    }
+    if (
+      wireType === "forge_issue" ||
+      wireType === "github_issue" ||
+      wireType === "forge_change_request" ||
+      wireType === "github_pr"
+    ) {
+      const number = typeof wire.number === "number" ? String(wire.number) : "";
+      return `wire-forge:${wireType}:${number}:${stringOrEmpty(wire.title)}`;
+    }
+    return `wire:${wireType}:${stringOrEmpty(wire.title) || item.label}`;
+  }
+  if (
+    kind === "forge_issue" ||
+    kind === "github_issue" ||
+    kind === "forge_change_request" ||
+    kind === "github_pr"
+  ) {
+    const inner = asRecord(rec.item);
+    const number = typeof inner?.number === "number" ? String(inner.number) : "";
+    return `forge:${kind}:${number}:${stringOrEmpty(inner?.title)}`;
+  }
+  if (kind === "browser_element") {
+    const att = asRecord(rec.attachment);
+    return `browser:${stringOrEmpty(att?.tag)}:${stringOrEmpty(att?.selector)}`;
+  }
+  if (kind === "review") {
+    const count = typeof rec.commentCount === "number" ? rec.commentCount : 0;
+    return `review:${count}`;
+  }
+  if (kind === "chat_history") {
+    const att = asRecord(rec.attachment);
+    return `chat-history:${stringOrEmpty(rec.id) || stringOrEmpty(att?.title)}`;
+  }
+  return `${kind}:${item.label}:${item.tone}`;
+}
+
+export interface AttachmentMentionDiff {
+  removedTokens: Set<string>;
+  renamedTokens: Map<string, string>;
+}
+
+/**
+ * Matches previous attachments against current attachments by object identity first,
+ * then by stable semantic fingerprint, returning tokens whose attachments were deleted
+ * and surviving tokens whose disambiguation label shifted as a result.
+ */
+export function diffAttachmentMentions(input: {
+  prevAttachments: readonly unknown[];
+  prevItems: readonly AttachmentMentionItem[];
+  nextAttachments: readonly unknown[];
+  nextItems: readonly AttachmentMentionItem[];
+}): AttachmentMentionDiff {
+  const { prevAttachments, prevItems, nextAttachments, nextItems } = input;
+  const matchedPrev = new Array<number>(prevItems.length).fill(-1);
+  const matchedNext = new Array<boolean>(nextItems.length).fill(false);
+
+  // Pass 1: exact object reference match (handles Paseo's filter-by-index removal directly).
+  for (let p = 0; p < prevItems.length; p += 1) {
+    const prevRaw = prevAttachments[prevItems[p]!.index - 1];
+    if (!prevRaw || typeof prevRaw !== "object") continue;
+    for (let n = 0; n < nextItems.length; n += 1) {
+      if (matchedNext[n]) continue;
+      if (nextAttachments[nextItems[n]!.index - 1] === prevRaw) {
+        matchedPrev[p] = n;
+        matchedNext[n] = true;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: semantic fingerprint fallback for cloned or re-wrapped attachment objects.
+  const nextKeyByIdx = nextItems.map((item) =>
+    attachmentIdentityKey(nextAttachments[item.index - 1], item),
+  );
+  for (let p = 0; p < prevItems.length; p += 1) {
+    if (matchedPrev[p] !== -1) continue;
+    const prevKey = attachmentIdentityKey(prevAttachments[prevItems[p]!.index - 1], prevItems[p]!);
+    for (let n = 0; n < nextItems.length; n += 1) {
+      if (matchedNext[n]) continue;
+      if (nextKeyByIdx[n] === prevKey) {
+        matchedPrev[p] = n;
+        matchedNext[n] = true;
+        break;
+      }
+    }
+  }
+
+  const unchangedSurvivingTokens = new Set<string>();
+  const renamedTokens = new Map<string, string>();
+  const removedTokens = new Set<string>();
+
+  for (let p = 0; p < prevItems.length; p += 1) {
+    const prevToken = prevItems[p]!.insertToken;
+    const n = matchedPrev[p]!;
+    if (n === -1) {
+      removedTokens.add(prevToken);
+    } else {
+      const nextToken = nextItems[n]!.insertToken;
+      if (prevToken === nextToken) {
+        unchangedSurvivingTokens.add(prevToken);
+      } else {
+        renamedTokens.set(prevToken, nextToken);
+      }
+    }
+  }
+
+  // Never drop a token if another surviving attachment still claims the exact same token.
+  for (const token of unchangedSurvivingTokens) {
+    removedTokens.delete(token);
+  }
+  for (const token of renamedTokens.keys()) {
+    removedTokens.delete(token);
+  }
+
+  return { removedTokens, renamedTokens };
+}
+
+interface TextEditOp {
+  origStart: number;
+  origEnd: number;
+  replLen: number;
+}
+
+function mapOffsetThroughEdits(
+  offset: number,
+  edits: readonly TextEditOp[],
+  nextLength: number,
+): number {
+  let delta = 0;
+  for (const edit of edits) {
+    if (offset <= edit.origStart) {
+      break;
+    }
+    if (offset >= edit.origEnd) {
+      delta += edit.replLen - (edit.origEnd - edit.origStart);
+      continue;
+    }
+    return Math.max(0, Math.min(edit.origStart + delta + edit.replLen, nextLength));
+  }
+  return Math.max(0, Math.min(offset + delta, nextLength));
+}
+
+const PUNCTUATION_AFTER_PILL_RE = /^[,.;:!?)\]}>]$/;
+
+/**
+ * Strips every inline pill belonging to deleted attachments in a single left-to-right pass,
+ * collapses duplicate spaces left behind, rewrites shifted disambiguation tokens on survivors,
+ * and maps the text selection cleanly through the edits.
+ */
+export function applyAttachmentRemovalToText(input: {
+  text: string;
+  selection?: { start: number; end: number };
+  prevItems: readonly AttachmentMentionItem[];
+  removedTokens: ReadonlySet<string>;
+  renamedTokens: ReadonlyMap<string, string>;
+}): { text: string; selection: { start: number; end: number }; changed: boolean } {
+  const { text, prevItems, removedTokens, renamedTokens } = input;
+  const fallbackSel = input.selection ?? { start: text.length, end: text.length };
+
+  if (!text || (removedTokens.size === 0 && renamedTokens.size === 0)) {
+    return { text, selection: fallbackSel, changed: false };
+  }
+
+  const prevLookup = buildComposerPillLookup(prevItems);
+  const ranges = findPillRanges(text, prevLookup);
+  if (ranges.length === 0) {
+    return { text, selection: fallbackSel, changed: false };
+  }
+
+  let out = "";
+  let cursor = 0;
+  const edits: TextEditOp[] = [];
+  const pushDeletion = (origStart: number, origEnd: number): void => {
+    const prev = edits[edits.length - 1];
+    if (prev && prev.replLen === 0 && prev.origEnd === origStart) {
+      prev.origEnd = origEnd;
+      return;
+    }
+    edits.push({ origStart, origEnd, replLen: 0 });
+  };
+
+  for (const range of ranges) {
+    if (range.start < cursor) continue;
+
+    if (removedTokens.has(range.rawToken)) {
+      if (range.start > cursor) {
+        out += text.slice(cursor, range.start);
+      }
+      const prevOutChar = out.length > 0 ? out[out.length - 1]! : "";
+      const nextInChar = range.end < text.length ? text[range.end]! : "";
+
+      if (
+        nextInChar === " " &&
+        (prevOutChar === "" || prevOutChar === " " || prevOutChar === "\n" || prevOutChar === "\t")
+      ) {
+        pushDeletion(range.start, range.end + 1);
+        cursor = range.end + 1;
+      } else if (
+        prevOutChar === " " &&
+        (nextInChar === "" || nextInChar === "\n" || PUNCTUATION_AFTER_PILL_RE.test(nextInChar))
+      ) {
+        out = out.slice(0, -1);
+        const lastEdit = edits[edits.length - 1];
+        if (lastEdit && lastEdit.replLen === 0 && lastEdit.origEnd === range.start) {
+          lastEdit.origStart -= 1;
+          lastEdit.origEnd = range.end;
+        } else {
+          pushDeletion(range.start - 1, range.end);
+        }
+        cursor = range.end;
+      } else {
+        pushDeletion(range.start, range.end);
+        cursor = range.end;
+      }
+      continue;
+    }
+
+    const renamed = renamedTokens.get(range.rawToken);
+    if (renamed !== undefined) {
+      if (range.start > cursor) {
+        out += text.slice(cursor, range.start);
+      }
+      out += renamed;
+      edits.push({ origStart: range.start, origEnd: range.end, replLen: renamed.length });
+      cursor = range.end;
+    }
+  }
+
+  if (edits.length === 0) {
+    return { text, selection: fallbackSel, changed: false };
+  }
+
+  if (cursor < text.length) {
+    out += text.slice(cursor);
+  }
+
+  const nextStart = mapOffsetThroughEdits(fallbackSel.start, edits, out.length);
+  const nextEnd = mapOffsetThroughEdits(fallbackSel.end, edits, out.length);
+
+  return {
+    text: out,
+    selection: { start: nextStart, end: Math.max(nextStart, nextEnd) },
+    changed: out !== text,
+  };
+}

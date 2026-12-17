@@ -8,7 +8,7 @@ In the chat composer, typing `@` replaces Paseo's default workspace directory lo
 - Navigate and confirm with `ArrowUp`, `ArrowDown`, `Enter`, `Tab`, or `Escape`, or click an item directly.
 - When multiple attachments share the same filename, Attachly disambiguates labels automatically using parent path segments or `#N` indices.
 - On desktop and web, confirmed `@` tags render as neutral grey inline pills inside both the live composer and sent user message bubbles, adapting automatically to light and dark themes.
-- Inline pills behave atomically: a single `Backspace` or `Delete` removes the whole pill, `ArrowLeft` and `ArrowRight` skip cleanly over pills, `Cmd/Ctrl+Z` undoes edits atomically, and copying or submitting preserves canonical plain-text `@` tokens.
+- Inline pills behave atomically: a single `Backspace` or `Delete` removes the whole pill, `ArrowLeft` and `ArrowRight` skip cleanly over pills, `Cmd/Ctrl+Z` undoes edits atomically, deleting an attachment automatically removes every inline tag pill referencing it from the composer text (and updates any remaining disambiguated duplicates), and copying or submitting preserves canonical plain-text `@` tokens.
 - Slash commands starting with `/` continue to work normally without interference.
 
 ## Quoting message text with Add to chat
