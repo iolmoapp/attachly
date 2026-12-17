@@ -1,7 +1,7 @@
 {
   "name": "attachly",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N refs), quote selected message text with Add to chat, attach folders by full path, and preserve folder/quote attachments across reloads and forks.",
   "license": "MIT",
   "repository": {

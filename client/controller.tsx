@@ -18,6 +18,7 @@ import {
 import { Platform, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import { Icon } from "@getpaseo/plugin/client/ui";
+import { extractComposerAttachments } from "../shared/composer-fiber";
 import {
   applyAttachmentRemovalToText,
   applyAttachmentTagReplacement,
@@ -443,30 +444,6 @@ function registerQuotesFromAttachments(attachments: readonly unknown[]): void {
       preview: parsed.body,
     });
   }
-}
-
-/** Extracts `attachments` from the composer's MessageInput subtree without touching host internals. */
-function extractComposerAttachments(node: unknown, depth = 0): readonly unknown[] {
-  if (depth > 6 || !node) return [];
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = extractComposerAttachments(item, depth + 1);
-      if (found.length > 0) return found;
-    }
-    return [];
-  }
-  if (!isValidElement(node)) return [];
-  const props = asRecord(node.props);
-  if (!props) return [];
-  if (
-    Array.isArray(props.attachments) &&
-    "attachmentSlot" in props &&
-    "onKeyPress" in props &&
-    "cwd" in props
-  ) {
-    return props.attachments;
-  }
-  return extractComposerAttachments(props.children, depth + 1);
 }
 
 function findFolderMenuAnchorKey(children: unknown): string | null {

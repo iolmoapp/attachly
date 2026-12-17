@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractComposerFromFiber, type ReactFiberLike } from "./composer-fiber.ts";
+import {
+  extractComposerAttachments,
+  extractComposerFromFiber,
+  type ReactFiberLike,
+} from "./composer-fiber.ts";
 
 function makeComposerProps(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -109,4 +113,74 @@ test("extractComposerFromFiber returns null when no Composer ancestor exists", (
   };
   assert.equal(extractComposerFromFiber(leaf), null);
   assert.equal(extractComposerFromFiber(null), null);
+});
+
+const MOCK_REACT_EL = Symbol.for("react.transitional.element");
+
+function makeElement(type: unknown, props: Record<string, unknown>) {
+  return { $$typeof: MOCK_REACT_EL, type, props };
+}
+
+test("extractComposerAttachments reads attachments from direct MessageInput subtree", () => {
+  const attachments = [{ kind: "workspace_file", path: "tmp/forkly-context.png" }];
+  const tree = [
+    makeElement("ForgeAutoAttach", { text: {} }),
+    makeElement("RenderProfile", {
+      id: "MessageInput",
+      children: makeElement("MessageInput", {
+        attachments,
+        attachmentSlot: makeElement("View", {}),
+        onKeyPress: () => false,
+        cwd: "/repo",
+      }),
+    }),
+  ];
+
+  assert.equal(extractComposerAttachments(tree), attachments);
+});
+
+test("extractComposerAttachments unwraps nested plugin wrapper prop bags like __vocallyProps", () => {
+  const attachments = [{ kind: "workspace_file", path: "tmp/forkly-context.png" }];
+  const origMessageInputProps = {
+    attachments,
+    attachmentSlot: makeElement("View", {}),
+    onKeyPress: () => false,
+    cwd: "/repo",
+  };
+  const tree = [
+    makeElement("RenderProfile", {
+      id: "MessageInput",
+      children: makeElement("VocallyMessageInputWrapper", {
+        __vocallyOrigType: { $$typeof: Symbol.for("react.memo"), type: () => null },
+        __vocallyOrigFn: () => null,
+        __vocallyProps: origMessageInputProps,
+      }),
+    }),
+  ];
+
+  assert.equal(extractComposerAttachments(tree), attachments);
+});
+
+test("extractComposerAttachments falls back to sibling ComposerGithubPicker selectedAttachments", () => {
+  const attachments = [{ kind: "workspace_file", path: "tmp/forkly-context.png" }];
+  const tree = [
+    makeElement("RenderProfile", {
+      id: "MessageInput",
+      children: makeElement("OpaqueThirdPartyWrapper", {}),
+    }),
+    makeElement("ComposerGithubPicker", {
+      selectedAttachments: attachments,
+      onToggleItem: () => undefined,
+      changeRequestContext: null,
+    }),
+  ];
+
+  assert.equal(extractComposerAttachments(tree), attachments);
+});
+
+test("extractComposerAttachments returns stable empty array for unrelated or empty subtrees", () => {
+  const a = extractComposerAttachments([makeElement("View", { foo: "bar" })]);
+  const b = extractComposerAttachments(null);
+  assert.deepEqual(a, []);
+  assert.equal(a, b);
 });
