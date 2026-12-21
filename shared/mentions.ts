@@ -88,9 +88,19 @@ const INVALID_MENTION_QUERY_CHARS = /[\s\n\r\t"'<>]/;
 const QUOTED_MESSAGE_PREFIX_RE =
   /^Quoted from (assistant message|user message|conversation)(?: \(@(quote-\d+)\))?:\n([\s\S]+)$/;
 const WORKSPACE_FILE_BLOCK_RE = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/;
+const LEADING_CHAT_HISTORY_SUMMARY_RE =
+  /^(?:\s*<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*)+/;
 const PROMPT_ATTACHMENT_BOUNDARY_RE =
   /(?:^|\n\n)(?=Workspace file: |Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
 const MAX_QUOTE_TITLE_LENGTH = 28;
+
+function formatLineRangeSuffix(startLine: number, endLine: number): string {
+  return startLine === endLine ? `:${startLine}` : `:${startLine}-${endLine}`;
+}
+
+export function stripLeadingChatHistorySummaries(text: string): string {
+  return text.replace(LEADING_CHAT_HISTORY_SUMMARY_RE, "").trim();
+}
 
 /** Mirrors Paseo's slash-command detector so `/` menus keep full priority over `@`. */
 export function hasActiveSlashCommand(text: string, cursorIndex: number): boolean {
@@ -344,14 +354,16 @@ export function parsePromptTextAttachmentSuffix(suffix: string): WireTextAttachm
 
 /**
  * Extracts text attachments persisted inside Paseo's `providerPromptText` beyond the clean `displayText`.
+ * Strips any leading `<chat-history-summary>` block prepended by a harness switch first so the
+ * first message of a new harness segment recovers its workspace-file, folder, and quote chips.
  */
 export function extractPromptTextAttachments(
   displayText: string,
   providerPromptText: string | null | undefined,
 ): WireTextAttachment[] {
   if (!providerPromptText) return [];
-  const clean = displayText.trim();
-  const full = providerPromptText.trim();
+  const clean = stripLeadingChatHistorySummaries(displayText);
+  const full = stripLeadingChatHistorySummaries(providerPromptText);
   if (!full || full === clean) return [];
 
   if (!clean) {
@@ -370,7 +382,7 @@ export function splitFlattenedPromptAttachments(rawText: string): {
   cleanText: string;
   attachments: WireTextAttachment[];
 } | null {
-  const full = rawText.trim();
+  const full = stripLeadingChatHistorySummaries(rawText);
   if (!full) return null;
 
   PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
@@ -394,6 +406,29 @@ export function extractWorkspacePathFromAttachment(wire: Record<string, unknown>
   if (wire.type !== "text" || typeof wire.text !== "string") return null;
   const match = WORKSPACE_FILE_BLOCK_RE.exec(wire.text.trim());
   return match?.[1]?.trim() || null;
+}
+
+export function parseWorkspaceFileWireAttachment(
+  wire: Record<string, unknown>,
+): { path: string; startLine?: number; endLine?: number; subtitle: string } | null {
+  if (wire.type !== "text" || typeof wire.text !== "string") return null;
+  const match = WORKSPACE_FILE_BLOCK_RE.exec(wire.text.trim());
+  const wsPath = match?.[1]?.trim();
+  if (!wsPath) return null;
+  const startLine = match?.[2] ? Number.parseInt(match[2], 10) : undefined;
+  const endLine = match?.[3] ? Number.parseInt(match[3], 10) : undefined;
+  if (
+    startLine !== undefined &&
+    endLine !== undefined &&
+    Number.isFinite(startLine) &&
+    Number.isFinite(endLine) &&
+    startLine > 0 &&
+    endLine >= startLine
+  ) {
+    const rangeText = startLine === endLine ? `${startLine}` : `${startLine}-${endLine}`;
+    return { path: wsPath, startLine, endLine, subtitle: `${wsPath} · ${rangeText}` };
+  }
+  return { path: wsPath, subtitle: wsPath };
 }
 
 interface RawAttachmentEntry {
@@ -470,11 +505,16 @@ function describeWireAgentAttachment(
 
     const wsMatch = WORKSPACE_FILE_BLOCK_RE.exec(text);
     const wsPath = wsMatch?.[1];
-    const lineSuffix = wsMatch?.[2] && wsMatch?.[3] ? `:${wsMatch[2]}-${wsMatch[3]}` : "";
+    const startLine = wsMatch?.[2] ? Number.parseInt(wsMatch[2], 10) : undefined;
+    const endLine = wsMatch?.[3] ? Number.parseInt(wsMatch[3], 10) : undefined;
+    const lineSuffix =
+      startLine !== undefined && endLine !== undefined && startLine > 0 && endLine >= startLine
+        ? formatLineRangeSuffix(startLine, endLine)
+        : "";
     const baseTitle = stringOrEmpty(wire.title) || (wsPath ? baseNameOf(wsPath) : `Text ${num}`);
     const label =
       wsPath && lineSuffix && !baseTitle.endsWith(lineSuffix) ? `${baseTitle}${lineSuffix}` : baseTitle;
-    const isFolder = Boolean(wsPath && (folderPaths.has(wsPath) || wsPath.endsWith("/")));
+    const isFolder = Boolean(wsPath && !lineSuffix && (folderPaths.has(wsPath) || wsPath.endsWith("/")));
     return {
       id: `restored-text:${num}`,
       index: num,
@@ -484,7 +524,15 @@ function describeWireAgentAttachment(
       tag: isFolder ? "Folder" : (extensionBadge(baseTitle) ?? "Text"),
       icon: isFolder ? "directory" : "file",
       tone: isFolder ? "directory" : "file",
-      searchFields: [label, wsPath ?? "", isFolder ? "folder directory" : "file", `#${num}`, String(num)],
+      searchFields: [
+        label,
+        wsPath ?? "",
+        startLine !== undefined ? `line ${startLine}` : "",
+        startLine !== undefined && endLine !== undefined ? `${baseTitle}:${startLine}-${endLine}` : "",
+        isFolder ? "folder directory" : "file",
+        `#${num}`,
+        String(num),
+      ],
     };
   }
   if (
@@ -583,13 +631,18 @@ function describeAttachment(
   if (kind === "workspace_file") {
     const path = stringOrEmpty(rec.path);
     if (!path) return null;
-    const isFolder = folderPaths.has(path) || path.endsWith("/");
     const sel = asRecord(rec.selection);
+    const startLine =
+      sel?.kind === "line_range" && typeof sel.startLine === "number" ? sel.startLine : undefined;
+    const endLine =
+      sel?.kind === "line_range" && typeof sel.endLine === "number" ? sel.endLine : undefined;
     const lineSuffix =
-      sel?.kind === "line_range" && typeof sel.startLine === "number" && typeof sel.endLine === "number"
-        ? `:${sel.startLine}-${sel.endLine}`
+      startLine !== undefined && endLine !== undefined && startLine > 0 && endLine >= startLine
+        ? formatLineRangeSuffix(startLine, endLine)
         : "";
-    const label = `${baseNameOf(path)}${lineSuffix}`;
+    const isFolder = !lineSuffix && (folderPaths.has(path) || path.endsWith("/"));
+    const baseName = baseNameOf(path);
+    const label = `${baseName}${lineSuffix}`;
     return {
       id: `workspace:${path}${lineSuffix}:${num}`,
       index: num,
@@ -599,7 +652,15 @@ function describeAttachment(
       tag: isFolder ? "Folder" : (extensionBadge(path) ?? "File"),
       icon: isFolder ? "directory" : "file",
       tone: isFolder ? "directory" : "file",
-      searchFields: [label, path, isFolder ? "folder directory" : "file", `#${num}`, String(num)],
+      searchFields: [
+        label,
+        path,
+        startLine !== undefined ? `line ${startLine}` : "",
+        startLine !== undefined && endLine !== undefined ? `${baseName}:${startLine}-${endLine}` : "",
+        isFolder ? "folder directory" : "file",
+        `#${num}`,
+        String(num),
+      ],
     };
   }
 
@@ -824,8 +885,8 @@ export function buildSentMessagePillLookup(
   const finalized = finalizeMentionItems(rawItems);
   const map = buildComposerPillLookup(finalized);
 
-  // Also register bare labels (without (#N) disambiguation, and legacy quote title tokens)
-  // in case attachments reordered on wire or came from older messages.
+  // Also register bare labels (without (#N) disambiguation, legacy `:N-N` single-line tokens,
+  // and legacy quote title tokens) in case attachments reordered on wire or came from older messages.
   for (const item of finalized) {
     const plainToken = formatAtTag(item.label);
     if (!map.has(plainToken)) {
@@ -835,6 +896,18 @@ export function buildSentMessagePillLookup(
         tone: item.tone,
         ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
       });
+    }
+    const singleLineMatch = /^(.+):(\d+)$/.exec(item.label);
+    if (singleLineMatch) {
+      const legacyRangeToken = formatAtTag(`${singleLineMatch[1]}:${singleLineMatch[2]}-${singleLineMatch[2]}`);
+      if (!map.has(legacyRangeToken)) {
+        map.set(legacyRangeToken, {
+          rawToken: legacyRangeToken,
+          displayLabel: stripQuotesFromAtToken(legacyRangeToken),
+          tone: item.tone,
+          ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
+        });
+      }
     }
   }
   return map;

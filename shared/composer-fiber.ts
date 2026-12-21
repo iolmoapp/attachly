@@ -12,6 +12,7 @@ export type OnChangeAttachmentsFn = (next: readonly unknown[] | AttachmentsUpdat
 export interface ResolvedComposerProps {
   agentId: string;
   serverId: string;
+  workspaceId?: string;
   onChangeAttachments: OnChangeAttachmentsFn;
 }
 
@@ -172,6 +173,9 @@ export function extractComposerFromFiber(
     return {
       agentId: props.agentId as string,
       serverId: props.serverId as string,
+      ...(typeof props.workspaceId === "string" && props.workspaceId
+        ? { workspaceId: props.workspaceId }
+        : {}),
       onChangeAttachments: props.onChangeAttachments as OnChangeAttachmentsFn,
     };
   }

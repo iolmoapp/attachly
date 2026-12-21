@@ -41,6 +41,7 @@ interface AgentAttachmentsCacheEntry {
   records: readonly RecoveredMessageAttachmentsRecord[];
   fetchedAt: number;
   inFlight: boolean;
+  attemptedKeys: Set<string>;
 }
 
 interface AttachlyRegistryState {
@@ -277,7 +278,10 @@ function normalizeLookupText(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-export function requestAgentMessageAttachments(agentId: string | null | undefined): void {
+export function requestAgentMessageAttachments(
+  agentId: string | null | undefined,
+  expectedKey?: string | null,
+): void {
   if (!agentId) return;
   const fetcher = getState().messageAttachmentsFetcher;
   if (!fetcher) return;
@@ -285,7 +289,14 @@ export function requestAgentMessageAttachments(agentId: string | null | undefine
   const cache = getAgentAttachmentsCache();
   const existing = cache.get(agentId);
   const now = Date.now();
-  if (existing && (existing.inFlight || now - existing.fetchedAt < AGENT_ATTACHMENT_CACHE_TTL_MS)) {
+  const normalizedKey = expectedKey?.trim() || null;
+  const isUnseenMessage = Boolean(
+    normalizedKey && existing && !existing.attemptedKeys.has(normalizedKey),
+  );
+  if (
+    existing &&
+    (existing.inFlight || (!isUnseenMessage && now - existing.fetchedAt < AGENT_ATTACHMENT_CACHE_TTL_MS))
+  ) {
     return;
   }
 
@@ -294,10 +305,16 @@ export function requestAgentMessageAttachments(agentId: string | null | undefine
     if (oldestKey !== undefined) cache.delete(oldestKey);
   }
 
+  const attemptedKeys = existing?.attemptedKeys ?? new Set<string>();
+  if (normalizedKey) {
+    attemptedKeys.add(normalizedKey);
+  }
+
   const entry: AgentAttachmentsCacheEntry = {
     records: existing?.records ?? [],
     fetchedAt: existing?.fetchedAt ?? 0,
     inFlight: true,
+    attemptedKeys,
   };
   cache.set(agentId, entry);
 
@@ -318,6 +335,9 @@ export function requestAgentMessageAttachments(agentId: string | null | undefine
 
       let quotesChanged = false;
       for (const rec of result.records) {
+        if (rec.messageId) attemptedKeys.add(rec.messageId);
+        if (rec.clientMessageId) attemptedKeys.add(rec.clientMessageId);
+        if (rec.providerMessageId) attemptedKeys.add(rec.providerMessageId);
         for (const att of rec.attachments) {
           const parsed = parseMessageQuoteText(att.text);
           if (!parsed || !att.title.trim()) continue;
@@ -342,6 +362,7 @@ export function requestAgentMessageAttachments(agentId: string | null | undefine
         records: result.records,
         fetchedAt: Date.now(),
         inFlight: false,
+        attemptedKeys,
       });
       if (result.records.length > 0 || metaChanged || quotesChanged) {
         emit();
@@ -352,6 +373,7 @@ export function requestAgentMessageAttachments(agentId: string | null | undefine
         records: existing?.records ?? [],
         fetchedAt: Date.now(),
         inFlight: false,
+        attemptedKeys,
       });
     });
 }

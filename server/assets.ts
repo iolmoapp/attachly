@@ -77,9 +77,9 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.0.0",
+      version: "1.1.0",
       description:
-        "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N refs), quote selected message text with Add to chat, attach folders by full path, and preserve folder/quote attachments across reloads and forks.",
+        "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N and :line refs), drag assistant file links or folders into chat, quote selected text with Add to chat, and preserve chips across reloads, forks, rewinds, and harness changes.",
     };
   }
 
@@ -140,7 +140,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
     iconUri,
     media,
     overview,
-    version: pkg.version ?? "1.0.0",
+    version: pkg.version ?? "1.1.0",
     description: manifest.description ?? pkg.description ?? "",
   };
   return cachedAssets;

@@ -1,7 +1,7 @@
 {
   "id": "attachly",
   "name": "Attachly",
-  "description": "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N refs), quote selected message text with Add to chat, attach folders by full path, and preserve folder/quote attachments across reloads and forks.",
+  "description": "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N and :line refs), drag assistant file links or folders into chat, quote selected text with Add to chat, and preserve chips across reloads, forks, rewinds, and harness changes.",
   "icon": "assets/icon.png",
   "media": [
     "assets/hero.png",

@@ -18,7 +18,11 @@ import {
 import { Platform, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { extractComposerAttachments } from "../shared/composer-fiber";
+import {
+  extractComposerAttachments,
+  extractComposerFromFiber,
+  type ReactFiberLike,
+} from "../shared/composer-fiber";
 import {
   applyAttachmentRemovalToText,
   applyAttachmentTagReplacement,
@@ -31,6 +35,7 @@ import {
   findActiveAtMention,
   formatQuoteSubtitle,
   parseMessageQuoteText,
+  parseWorkspaceFileWireAttachment,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
   type AttachmentAutocompleteOption,
@@ -42,7 +47,9 @@ import {
 import {
   WORKSPACE_FILE_DRAG_MIME,
   buildAbsoluteFolderPath,
+  parseAssistantFileLinkTarget,
   serializeFolderDragPayload,
+  serializeWorkspaceFileDragPayload,
 } from "../shared/paths";
 import {
   getAttachlyIconUri,
@@ -145,6 +152,7 @@ interface FolderMenuContextValue {
 interface WebDragEventLike {
   dataTransfer?: {
     effectAllowed: string;
+    clearData?(format?: string): void;
     setData(type: string, data: string): void;
   } | null;
 }
@@ -219,10 +227,17 @@ function MutedIcon({ name, size }: { name: string; size: number }) {
   );
 }
 
+interface RestoredWorkspaceDisplayInfo {
+  path: string;
+  subtitle: string;
+  isFolder: boolean;
+}
+
 interface ComposerEditorContextValue {
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   activeMention: MentionRange | null;
   lastInsertedPillEndRef: { current: number | null };
+  restoredWorkspaceByTitle: ReadonlyMap<string, RestoredWorkspaceDisplayInfo>;
 }
 
 interface UserMessageContextValue {
@@ -232,12 +247,25 @@ interface UserMessageContextValue {
   quoteSourceByTitle: ReadonlyMap<string, MessageQuoteSource>;
 }
 
+interface AssistantFileLinkContextValue {
+  serverId: string;
+  workspaceId: string | null;
+  workspaceRoot: string;
+  relativePathBase?: string;
+}
+
+interface MarkdownLinkContextValue {
+  destinationRef: { current: string | null };
+}
+
 const AttachlyPopoverCtx = createContext<PopoverOverride | null>(null);
 const AttachlyComposerEditorCtx = createContext<ComposerEditorContextValue | null>(null);
 const AttachlyUserMessageCtx = createContext<UserMessageContextValue | null>(null);
 const AttachlyExplorerCtx = createContext<ExplorerContextValue | null>(null);
 const AttachlyFolderRowCtx = createContext<FolderRowContextValue | null>(null);
 const AttachlyFolderMenuCtx = createContext<FolderMenuContextValue | null>(null);
+const AttachlyAssistantFileLinkCtx = createContext<AssistantFileLinkContextValue | null>(null);
+const AttachlyMarkdownLinkCtx = createContext<MarkdownLinkContextValue | null>(null);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
@@ -426,6 +454,91 @@ function isUserMessageTextProps(props: Record<string, unknown>): boolean {
       props.selectable === true &&
       typeof props.children === "string",
   );
+}
+
+function isAssistantFileLinkResolverProviderProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  return Boolean(
+    typeof props.serverId === "string" &&
+      "workspaceRoot" in props &&
+      "onOpenWorkspaceFile" in props &&
+      "workspace" in props &&
+      "children" in props,
+  );
+}
+
+function isMarkdownLinkProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  const link = asRecord(props.link);
+  const anchorProps = asRecord(props.anchorProps);
+  return Boolean(
+    link &&
+      typeof link.url === "string" &&
+      anchorProps &&
+      "children" in props &&
+      !("onSelect" in props),
+  );
+}
+
+function isMarkdownLinkTooltipContentProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  if (props.side !== "top" || props.align !== "start" || props.maxWidth !== 520) return false;
+  if (!isValidElement(props.children)) return false;
+  const childProps = asRecord(props.children.props);
+  return Boolean(childProps && typeof childProps.destination === "string" && "title" in childProps);
+}
+
+function readReactFiberFromElement(node: unknown): ReactFiberLike | null {
+  if (!node || typeof node !== "object") return null;
+  const rec = node as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
+      const fiber = rec[key];
+      if (fiber && typeof fiber === "object") return fiber as ReactFiberLike;
+    }
+  }
+  return null;
+}
+
+function resolveWorkspaceFromNearestComposer(
+  startElement: unknown,
+): { serverId: string; workspaceId: string } | null {
+  let cur = startElement as WebElementLike | null | undefined;
+  for (let depth = 0; cur && depth < 40; depth += 1) {
+    const input = cur.querySelector?.("[data-composer-input]");
+    if (input) {
+      const resolved = extractComposerFromFiber(readReactFiberFromElement(input));
+      if (resolved?.serverId && resolved.workspaceId) {
+        return { serverId: resolved.serverId, workspaceId: resolved.workspaceId };
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function mergeRecoveredTextAttachments(
+  propAttachments: readonly unknown[],
+  recovered: readonly unknown[],
+): unknown[] {
+  if (recovered.length === 0) return [...propAttachments];
+  if (propAttachments.length === 0) return [...recovered];
+  const existingTexts = new Set<string>();
+  for (const att of propAttachments) {
+    const rec = asRecord(att);
+    if (rec?.type === "text" && typeof rec.text === "string") {
+      existingTexts.add(rec.text.trim());
+    }
+  }
+  const merged = [...propAttachments];
+  for (const att of recovered) {
+    const rec = asRecord(att);
+    const key = rec?.type === "text" && typeof rec.text === "string" ? rec.text.trim() : "";
+    if (key && existingTexts.has(key)) continue;
+    if (key) existingTexts.add(key);
+    merged.push(att);
+  }
+  return merged;
 }
 
 function registerQuotesFromAttachments(attachments: readonly unknown[]): void {
@@ -762,13 +875,34 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       };
     }, [activeMention, handleSelect, options, ourVisible, selectedIndex, status]);
 
+    const restoredWorkspaceByTitle = useMemo(() => {
+      const map = new Map<string, RestoredWorkspaceDisplayInfo>();
+      if (folderVersion < 0) return map;
+      for (const att of rawAttachments) {
+        const rec = asRecord(att);
+        if (!rec || rec.kind !== "agent_attachment") continue;
+        const wire = asRecord(rec.attachment);
+        if (!wire) continue;
+        const parsedWs = parseWorkspaceFileWireAttachment(wire);
+        if (!parsedWs) continue;
+        const title = typeof wire.title === "string" ? wire.title.trim() : "";
+        if (!title) continue;
+        const isFolder =
+          parsedWs.startLine === undefined &&
+          (isAttachedFolder(parsedWs.path) || parsedWs.path.endsWith("/"));
+        map.set(title, { path: parsedWs.path, subtitle: parsedWs.subtitle, isFolder });
+      }
+      return map;
+    }, [folderVersion, rawAttachments]);
+
     const editorCtx = useMemo<ComposerEditorContextValue>(
       () => ({
         pillLookup,
         activeMention,
         lastInsertedPillEndRef,
+        restoredWorkspaceByTitle,
       }),
-      [activeMention, pillLookup],
+      [activeMention, pillLookup, restoredWorkspaceByTitle],
     );
 
     const innerEl = renderOrig(OrigType, {
@@ -822,16 +956,22 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const rawMessage = typeof rest.message === "string" ? rest.message : "";
     const agentId = typeof rest.agentId === "string" ? rest.agentId : undefined;
 
+    const lookupKey =
+      (typeof rest.messageId === "string" && rest.messageId) ||
+      (typeof rest.itemId === "string" && rest.itemId) ||
+      null;
+
     useEffect(() => {
       if (propAttachments.length > 0) {
         registerQuotesFromAttachments(propAttachments);
-      } else if (agentId) {
-        requestAgentMessageAttachments(agentId);
       }
-    }, [agentId, propAttachments]);
+      if (agentId) {
+        requestAgentMessageAttachments(agentId, lookupKey);
+      }
+    }, [agentId, lookupKey, propAttachments]);
 
     const recovered = useMemo(() => {
-      if (propAttachments.length > 0 || folderVersion < 0) return null;
+      if (folderVersion < 0) return null;
       const fromDb = lookupRecoveredUserMessage({
         agentId,
         itemId: rest.itemId,
@@ -850,10 +990,17 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         }
       }
       return null;
-    }, [agentId, folderVersion, propAttachments.length, rawMessage, rest.itemId, rest.messageId, rest.timestamp]);
+    }, [agentId, folderVersion, rawMessage, rest.itemId, rest.messageId, rest.timestamp]);
 
-    const effectiveAttachments = recovered ? recovered.attachments : propAttachments;
+    const effectiveAttachments = useMemo(
+      () =>
+        recovered
+          ? mergeRecoveredTextAttachments(propAttachments, recovered.attachments)
+          : propAttachments,
+      [propAttachments, recovered],
+    );
     const effectiveMessage = recovered ? recovered.cleanText : rawMessage;
+    const attachmentsChanged = effectiveAttachments.length > propAttachments.length;
 
     useEffect(() => {
       if (recovered && recovered.attachments.length > 0) {
@@ -872,9 +1019,13 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         if (!rec) continue;
         const title = typeof rec.title === "string" ? rec.title.trim() : "";
         if (!title) continue;
-        const wsPath = extractWorkspacePathFromAttachment(rec);
-        if (wsPath && (isAttachedFolder(wsPath) || wsPath.endsWith("/"))) {
-          folders.set(title, wsPath);
+        const parsedWs = parseWorkspaceFileWireAttachment(rec);
+        if (
+          parsedWs &&
+          parsedWs.startLine === undefined &&
+          (isAttachedFolder(parsedWs.path) || parsedWs.path.endsWith("/"))
+        ) {
+          folders.set(title, parsedWs.path);
           continue;
         }
         if (rec.type === "text" && typeof rec.text === "string") {
@@ -904,7 +1055,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     );
 
     const nextProps =
-      recovered && propAttachments.length === 0
+      attachmentsChanged || effectiveMessage !== rawMessage
         ? { ...rest, message: effectiveMessage, attachments: effectiveAttachments }
         : rest;
 
@@ -1195,12 +1346,155 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     });
   }
 
+  function AttachlyAssistantFileLinkBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      serverId: string;
+      workspace?: { serverId?: string; workspaceId?: string; id?: string } | null;
+      workspaceRoot?: string;
+      relativePathBase?: string;
+      [key: string]: unknown;
+    };
+    const ws = asRecord(rest.workspace);
+    const serverId =
+      (typeof ws?.serverId === "string" && ws.serverId) ||
+      (typeof rest.serverId === "string" ? rest.serverId : "");
+    const workspaceId =
+      (typeof ws?.workspaceId === "string" && ws.workspaceId) ||
+      (typeof ws?.id === "string" && ws.id) ||
+      null;
+    const workspaceRoot = typeof rest.workspaceRoot === "string" ? rest.workspaceRoot : "";
+    const relativePathBase =
+      typeof rest.relativePathBase === "string" ? rest.relativePathBase : undefined;
+
+    const ctxValue = useMemo<AssistantFileLinkContextValue>(
+      () => ({ serverId, workspaceId, workspaceRoot, relativePathBase }),
+      [relativePathBase, serverId, workspaceId, workspaceRoot],
+    );
+
+    return origJsx(AttachlyAssistantFileLinkCtx.Provider, {
+      value: ctxValue,
+      children: renderOrig(OrigType, rest),
+    });
+  }
+
+  function AttachlyMarkdownLinkBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      link: { url: string; sourceType?: string };
+      anchorProps?: { href?: string; [key: string]: unknown };
+      [key: string]: unknown;
+    };
+    const fileLinkCtx = useContext(AttachlyAssistantFileLinkCtx);
+    const alreadyInside = useContext(AttachlyMarkdownLinkCtx);
+    const destinationRef = useRef<string | null>(null);
+    const linkCtxValue = useMemo<MarkdownLinkContextValue>(() => ({ destinationRef }), []);
+
+    const linkUrl = rest.link.url;
+    const anchorHref = typeof rest.anchorProps?.href === "string" ? rest.anchorProps.href : undefined;
+
+    const directTarget = useMemo(() => {
+      if (!fileLinkCtx || alreadyInside) return null;
+      return parseAssistantFileLinkTarget({
+        url: linkUrl,
+        href: anchorHref,
+        workspaceRoot: fileLinkCtx.workspaceRoot,
+        relativePathBase: fileLinkCtx.relativePathBase,
+      });
+    }, [alreadyInside, anchorHref, fileLinkCtx, linkUrl]);
+
+    const handleDragStart = useCallback(
+      (rawEvent: unknown) => {
+        if (!fileLinkCtx) return;
+        const event = rawEvent as WebDragEventLike & { currentTarget?: unknown };
+        if (!event?.dataTransfer) return;
+
+        const target = parseAssistantFileLinkTarget({
+          url: linkUrl,
+          href: anchorHref,
+          tooltipDestination: destinationRef.current,
+          workspaceRoot: fileLinkCtx.workspaceRoot,
+          relativePathBase: fileLinkCtx.relativePathBase,
+        });
+        if (!target) return;
+
+        let serverId = fileLinkCtx.serverId;
+        let workspaceId = fileLinkCtx.workspaceId;
+        if (!serverId || !workspaceId) {
+          const fallback = resolveWorkspaceFromNearestComposer(event.currentTarget);
+          if (fallback) {
+            serverId = serverId || fallback.serverId;
+            workspaceId = workspaceId || fallback.workspaceId;
+          }
+        }
+        if (!serverId || !workspaceId) return;
+
+        if (target.isDirectory) {
+          registerAttachedFolder(target.path);
+        }
+        try {
+          event.dataTransfer.clearData?.();
+        } catch {
+          // Ignore browser clearData restrictions.
+        }
+        event.dataTransfer.effectAllowed = "copy";
+        event.dataTransfer.setData(
+          WORKSPACE_FILE_DRAG_MIME,
+          serializeWorkspaceFileDragPayload({
+            serverId,
+            workspaceId,
+            path: target.path,
+            selection: target.selection,
+          }),
+        );
+      },
+      [anchorHref, fileLinkCtx, linkUrl],
+    );
+
+    if (!fileLinkCtx || alreadyInside || Platform.OS !== "web") {
+      return renderOrig(OrigType, rest);
+    }
+
+    const inner = origJsx(AttachlyMarkdownLinkCtx.Provider, {
+      value: linkCtxValue,
+      children: renderOrig(OrigType, rest),
+    });
+
+    if (!directTarget) {
+      return inner;
+    }
+
+    return origJsx("span", {
+      style: { display: "inline" },
+      draggable: true,
+      onDragStart: handleDragStart,
+      "data-attachly-file-link": "true",
+      children: inner,
+    });
+  }
+
+  function AttachlyLinkDestinationObserver(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const linkCtx = useContext(AttachlyMarkdownLinkCtx);
+    const childProps = isValidElement(rest.children) ? asRecord(rest.children.props) : null;
+    const destination = typeof childProps?.destination === "string" ? childProps.destination : null;
+
+    useLayoutEffect(() => {
+      if (linkCtx && destination) {
+        linkCtx.destinationRef.current = destination;
+      }
+    }, [destination, linkCtx]);
+
+    return renderOrig(OrigType, rest);
+  }
+
   function AttachlyCompactAttachmentsBridge(rawProps: Record<string, unknown>) {
     const { __attachlyOrigType: OrigType, entries, ...rest } = rawProps as {
       __attachlyOrigType: unknown;
       entries: readonly Record<string, unknown>[];
       [key: string]: unknown;
     };
+    const editorCtx = useContext(AttachlyComposerEditorCtx);
     const folderVersion = useSyncExternalStore(
       subscribeFolderRegistry,
       getFolderRegistryVersion,
@@ -1213,7 +1507,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       const next = entries.map((entry) => {
         if (!entry) return entry;
         if (
-          entry.testID === "composer-workspace-file-attachment-pill" &&
+          (entry.testID === "composer-workspace-file-attachment-pill" ||
+            entry.testID === "composer-restored-attachment-pill") &&
           typeof entry.detail === "string" &&
           isAttachedFolder(entry.detail)
         ) {
@@ -1235,6 +1530,26 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
             entry.type === "" ||
             entry.type === undefined)
         ) {
+          const restoredWs = editorCtx?.restoredWorkspaceByTitle.get(entry.title.trim());
+          if (restoredWs) {
+            changed = true;
+            if (restoredWs.isFolder) {
+              return {
+                ...entry,
+                type: "Folder",
+                detail: restoredWs.path,
+                kind: { type: "file", fileType: "Folder" },
+                lead: {
+                  type: "icon",
+                  icon: origJsx(MutedIcon, { name: "Folder", size: 14 }),
+                },
+              };
+            }
+            return {
+              ...entry,
+              detail: restoredWs.subtitle,
+            };
+          }
           const quoteMeta = getQuotedMessageMeta(entry.title);
           if (quoteMeta) {
             changed = true;
@@ -1252,7 +1567,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         return entry;
       });
       return changed ? next : entries;
-    }, [entries, folderVersion]);
+    }, [editorCtx?.restoredWorkspaceByTitle, entries, folderVersion]);
 
     return renderOrig(OrigType, { ...rest, entries: enhancedEntries });
   }
@@ -1266,6 +1581,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       [key: string]: unknown;
     };
     const msgCtx = useContext(AttachlyUserMessageCtx);
+    const editorCtx = useContext(AttachlyComposerEditorCtx);
     const folderVersion = useSyncExternalStore(
       subscribeFolderRegistry,
       getFolderRegistryVersion,
@@ -1280,6 +1596,14 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     }
     if (subtitle === "Text" && typeof rest.title === "string") {
       const trimmedTitle = rest.title.trim();
+      const restoredWs = editorCtx?.restoredWorkspaceByTitle.get(trimmedTitle);
+      if (restoredWs) {
+        if (restoredWs.isFolder) {
+          const folderIcon = origJsx(MutedIcon, { name: "Folder", size: 14 });
+          return origJsx(OrigType, { ...rest, subtitle: restoredWs.path, icon: folderIcon });
+        }
+        return origJsx(OrigType, { ...rest, subtitle: restoredWs.subtitle });
+      }
       const sentFolderPath = msgCtx?.folderByTitle.get(trimmedTitle);
       if (sentFolderPath) {
         const folderIcon = origJsx(MutedIcon, { name: "Folder", size: 14 });
@@ -1323,6 +1647,9 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyFolderMenuItemBridge,
     AttachlyCompactAttachmentsBridge,
     AttachlyAttachmentLabelBridge,
+    AttachlyAssistantFileLinkBridge,
+    AttachlyMarkdownLinkBridge,
+    AttachlyLinkDestinationObserver,
     AttachlyPluginTileBridge,
     MutedIcon,
   ]);
@@ -1340,6 +1667,9 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyFolderMenuItemBridge,
     AttachlyCompactAttachmentsBridge,
     AttachlyAttachmentLabelBridge,
+    AttachlyAssistantFileLinkBridge,
+    AttachlyMarkdownLinkBridge,
+    AttachlyLinkDestinationObserver,
     AttachlyPluginTileBridge,
     ownWrappers,
   };
@@ -1467,6 +1797,30 @@ export function installAttachlyController(): () => void {
           if (isAttachmentLabelProps(props)) {
             return origJsx(
               wrappers.AttachlyAttachmentLabelBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isAssistantFileLinkResolverProviderProps(props)) {
+            return origJsx(
+              wrappers.AttachlyAssistantFileLinkBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isMarkdownLinkProps(props)) {
+            return origJsx(
+              wrappers.AttachlyMarkdownLinkBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isMarkdownLinkTooltipContentProps(props)) {
+            return origJsx(
+              wrappers.AttachlyLinkDestinationObserver,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );

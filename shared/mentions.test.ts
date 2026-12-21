@@ -503,3 +503,58 @@ test("deleting a colliding duplicate removes its pill and re-indexes surviving p
   });
   assert.equal(res2to1.text, "Use vs @shot.png");
 });
+
+test("dragged single-line and line-range workspace files tag consistently and survive harness-switch handoff prompts", () => {
+  const singleLineAtt = {
+    kind: "workspace_file",
+    path: "/Users/olmopallaroni/paseo-plugins/attachly/package.json",
+    selection: { kind: "line_range", startLine: 4, endLine: 4 },
+  };
+  const rangeAtt = {
+    kind: "workspace_file",
+    path: "client/controller.tsx",
+    selection: { kind: "line_range", startLine: 10, endLine: 20 },
+  };
+  const items = buildAttachmentMentionItems([singleLineAtt, rangeAtt], new Set());
+  assert.equal(items[0]!.label, "package.json:4");
+  assert.equal(items[0]!.insertToken, "@package.json:4");
+  assert.equal(items[1]!.label, "controller.tsx:10-20");
+  assert.equal(items[1]!.insertToken, "@controller.tsx:10-20");
+
+  // Harness change prepends <chat-history-summary> ahead of the first post-switch message in providerPromptText.
+  const postSwitchPrompt =
+    "<chat-history-summary>\nChat history from this Paseo conversation before switching from antigravity to pi.\n\n[User] hi\n[Assistant] ready\n</chat-history-summary>\n\n" +
+    "Check @package.json:4 and @controller.tsx:10-20\n\n" +
+    "Workspace file: /Users/olmopallaroni/paseo-plugins/attachly/package.json\nLines: 4-4\n\n" +
+    "Workspace file: client/controller.tsx\nLines: 10-20";
+
+  const recovered = extractPromptTextAttachments(
+    "Check @package.json:4 and @controller.tsx:10-20",
+    postSwitchPrompt,
+  );
+  assert.equal(recovered.length, 2);
+  assert.equal(recovered[0]!.title, "package.json");
+  assert.equal(
+    recovered[0]!.text,
+    "Workspace file: /Users/olmopallaroni/paseo-plugins/attachly/package.json\nLines: 4-4",
+  );
+  assert.equal(recovered[1]!.title, "controller.tsx");
+  assert.equal(recovered[1]!.text, "Workspace file: client/controller.tsx\nLines: 10-20");
+
+  // Sent-message pill lookup matches both concise @package.json:4 and legacy @package.json:4-4.
+  const sentLookup = buildSentMessagePillLookup([], recovered, new Set());
+  const segs = segmentTextWithPills("Check @package.json:4 and @controller.tsx:10-20", sentLookup);
+  const pills = segs.filter((s) => s.kind === "pill");
+  assert.equal(pills.length, 2);
+  assert.equal(pills[0]!.displayLabel, "@package.json:4");
+  assert.equal(pills[1]!.displayLabel, "@controller.tsx:10-20");
+
+  const legacySegs = segmentTextWithPills("Check @package.json:4-4", sentLookup);
+  assert.equal(legacySegs.filter((s) => s.kind === "pill").length, 1);
+
+  // Flattened post-switch prompt also splits cleanly without leaking <chat-history-summary>.
+  const split = splitFlattenedPromptAttachments(postSwitchPrompt);
+  assert.ok(split);
+  assert.equal(split.cleanText, "Check @package.json:4 and @controller.tsx:10-20");
+  assert.equal(split.attachments.length, 2);
+});
