@@ -155,6 +155,44 @@ const ATTACHLY_CSS = `
 :root[${THEME_ATTR}="light"] .attachly-selection-popover svg {
   color: #475569;
 }
+
+/* Paseo tab drag-to-composer drop highlight & floating ghost badge */
+[data-attachly-drop-active="true"] {
+  outline: 2px solid var(--colors-accent, #60a5fa) !important;
+  outline-offset: 2px;
+  border-radius: 14px;
+  transition: outline-color 100ms ease;
+}
+
+.attachly-drag-ghost {
+  position: fixed;
+  z-index: 2147483645;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--colors-accent, rgba(96, 165, 250, 0.55));
+  background: var(--colors-surface1, rgba(24, 24, 27, 0.96));
+  color: var(--colors-foreground, #f4f4f5);
+  font-family: var(--paseo-ui-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  white-space: nowrap;
+}
+
+:root[${THEME_ATTR}="light"] .attachly-drag-ghost {
+  background: var(--colors-surface1, rgba(255, 255, 255, 0.98));
+  color: var(--colors-foreground, #18181b);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+}
 `;
 
 function parseColorRgb(color: string): [number, number, number] | null {

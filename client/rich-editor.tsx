@@ -537,12 +537,28 @@ export const AttachlyRichComposerInput = forwardRef<
           const live = getDomSelectionOffsets(el);
           return live ? live.start : selectionRef.current.start;
         },
+        set: (next: number) => {
+          const pos = Number.isFinite(next) ? Math.max(0, Math.min(next, textRef.current.length)) : 0;
+          const end = Math.max(pos, selectionRef.current.end);
+          selectionRef.current = { start: pos, end };
+          if (document.activeElement === el) {
+            setDomSelectionOffsets(el, pos, end);
+          }
+        },
       },
       selectionEnd: {
         configurable: true,
         get: () => {
           const live = getDomSelectionOffsets(el);
           return live ? live.end : selectionRef.current.end;
+        },
+        set: (next: number) => {
+          const pos = Number.isFinite(next) ? Math.max(0, Math.min(next, textRef.current.length)) : 0;
+          const start = Math.min(selectionRef.current.start, pos);
+          selectionRef.current = { start, end: pos };
+          if (document.activeElement === el) {
+            setDomSelectionOffsets(el, start, pos);
+          }
         },
       },
       setSelectionRange: {

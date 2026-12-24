@@ -1,8 +1,8 @@
 {
   "name": "attachly",
   "private": true,
-  "version": "1.1.0",
-  "description": "Tag already-attached files, images, folders, and message quotes with @ and neutral grey inline pills (using concise @quote-N and :line refs), drag assistant file links or folders into chat, quote selected text with Add to chat, and preserve chips across reloads, forks, rewinds, and harness changes.",
+  "version": "1.2.0",
+  "description": "Attach anything dragged into chat (including macOS apps, folders, >50MB files as lightweight path references, and Paseo topbar/sidebar tabs as agent, terminal, or browser IDs), tag attachments with @ pills, quote text with Add to chat, and preserve chips across reloads, forks, rewinds, and harness changes.",
   "license": "MIT",
   "repository": {
     "type": "git",

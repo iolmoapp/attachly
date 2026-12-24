@@ -15,6 +15,44 @@ export type PillTone = "file" | "directory" | "quote" | "plugin";
 
 export type MessageQuoteSource = "assistant" | "user" | "message";
 
+export type PathReferenceKind = "app" | "folder" | "file" | "item";
+
+export type PaseoTabRefKind = "agent" | "terminal" | "browser" | "workspace" | "commit";
+
+export interface PathReferenceAgentAttachment {
+  kind: "agent_attachment";
+  attachment: {
+    type: "text";
+    mimeType: "text/plain";
+    title: string;
+    text: string;
+  };
+}
+
+export interface PaseoTabAgentAttachment {
+  kind: "agent_attachment";
+  attachment: {
+    type: "text";
+    mimeType: "text/plain";
+    title: string;
+    text: string;
+  };
+}
+
+export interface ParsedPaseoTabRef {
+  kind: PaseoTabRefKind;
+  id: string;
+  parentAgentId?: string;
+  title?: string;
+}
+
+export interface ParsedDraggableTabTarget {
+  kind: PaseoTabRefKind | "file";
+  id: string;
+  parentAgentId?: string;
+  title?: string;
+}
+
 export interface MessageQuoteAgentAttachment {
   kind: "agent_attachment";
   attachment: {
@@ -88,11 +126,16 @@ const INVALID_MENTION_QUERY_CHARS = /[\s\n\r\t"'<>]/;
 const QUOTED_MESSAGE_PREFIX_RE =
   /^Quoted from (assistant message|user message|conversation)(?: \(@(quote-\d+)\))?:\n([\s\S]+)$/;
 const WORKSPACE_FILE_BLOCK_RE = /^Workspace file: (.+?)(?:\nLines: (\d+)-(\d+))?$/;
+const PATH_REF_BLOCK_RE = /^Path reference \((app|folder|file|item)\): (.+)$/;
+const PASEO_TAB_REF_RE =
+  /^Paseo (agent|terminal|browser|workspace|commit) reference:\n(?:Agent|Terminal|Browser|Workspace|Commit) (?:ID|SHA): ([^\n]+)(?:\nParent Agent ID: ([^\n]+))?(?:\nTitle: ([^\n]+))?$/;
 const LEADING_CHAT_HISTORY_SUMMARY_RE =
   /^(?:\s*<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*)+/;
 const PROMPT_ATTACHMENT_BOUNDARY_RE =
-  /(?:^|\n\n)(?=Workspace file: |Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
+  /(?:^|\n\n)(?=Workspace file: |Path reference \((?:app|folder|file|item)\): |Paseo (?:agent|terminal|browser|workspace|commit) reference:\n|Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
 const MAX_QUOTE_TITLE_LENGTH = 28;
+const MAC_PACKAGE_EXT_RE =
+  /\.(?:app|bundle|framework|pkg|prefpane|xcodeproj|xcworkspace|rtfd|pages|numbers|key|plugin|kext|qlgenerator|saver|xpc|playground|wdgt)$/i;
 
 function formatLineRangeSuffix(startLine: number, endLine: number): string {
   return startLine === endLine ? `:${startLine}` : `:${startLine}-${endLine}`;
@@ -291,6 +334,237 @@ export function appendMessageQuoteAttachment<T>(
   return [...current, next as unknown as T];
 }
 
+export function isMacAppBundlePath(rawPath: string): boolean {
+  const clean = rawPath.trim().replace(/[\\/]+$/, "");
+  return MAC_PACKAGE_EXT_RE.test(clean);
+}
+
+export function parsePathReferenceText(
+  text: string,
+): { kind: PathReferenceKind; path: string } | null {
+  const match = PATH_REF_BLOCK_RE.exec(text.trim());
+  if (!match?.[1] || !match[2]) return null;
+  const kind = match[1] as PathReferenceKind;
+  const refPath = match[2].trim();
+  if (!refPath) return null;
+  return { kind, path: refPath };
+}
+
+export function buildPathReferenceAttachment(input: {
+  path: string;
+  kind: PathReferenceKind;
+  title?: string;
+}): PathReferenceAgentAttachment | null {
+  const cleanPath = input.path.trim().replace(/(?!^[\\/]$)[\\/]+$/, "");
+  if (!cleanPath) return null;
+  const title = input.title?.trim() || baseNameOf(cleanPath);
+  return {
+    kind: "agent_attachment",
+    attachment: {
+      type: "text",
+      mimeType: "text/plain",
+      title,
+      text: `Path reference (${input.kind}): ${cleanPath}`,
+    },
+  };
+}
+
+export function appendPathReferenceAttachment<T>(
+  current: readonly T[],
+  next: PathReferenceAgentAttachment,
+): T[] {
+  const nextParsed = parsePathReferenceText(next.attachment.text);
+  const duplicate = current.some((candidate) => {
+    const rec = asRecord(candidate);
+    if (!rec || rec.kind !== "agent_attachment") return false;
+    const wire = asRecord(rec.attachment);
+    if (wire?.type !== "text" || typeof wire.text !== "string") return false;
+    if (wire.text === next.attachment.text) return true;
+    if (!nextParsed) return false;
+    const prevParsed = parsePathReferenceText(wire.text);
+    return Boolean(prevParsed && prevParsed.path === nextParsed.path);
+  });
+  if (duplicate) return current as T[];
+  return [...current, next as unknown as T];
+}
+
+export function formatPaseoTabKindLabel(kind: PaseoTabRefKind): string {
+  switch (kind) {
+    case "agent":
+      return "Agent";
+    case "terminal":
+      return "Terminal";
+    case "browser":
+      return "Browser";
+    case "workspace":
+      return "Workspace";
+    case "commit":
+      return "Commit";
+  }
+}
+
+export function formatPaseoTabSubtitle(ref: ParsedPaseoTabRef): string {
+  const shortId = ref.kind === "commit" ? ref.id.slice(0, 10) : ref.id;
+  return `${ref.kind} · ${shortId}`;
+}
+
+export function parsePaseoTabReferenceText(text: string): ParsedPaseoTabRef | null {
+  const match = PASEO_TAB_REF_RE.exec(text.trim());
+  if (!match?.[1] || !match[2]) return null;
+  const kind = match[1] as PaseoTabRefKind;
+  const id = match[2].trim();
+  if (!id) return null;
+  const parentAgentId = match[3]?.trim() || undefined;
+  const title = match[4]?.trim() || undefined;
+  return {
+    kind,
+    id,
+    ...(parentAgentId ? { parentAgentId } : {}),
+    ...(title ? { title } : {}),
+  };
+}
+
+export function buildPaseoTabAttachment(input: {
+  kind: PaseoTabRefKind;
+  id: string;
+  title?: string;
+  parentAgentId?: string;
+}): PaseoTabAgentAttachment | null {
+  const id = input.id.trim();
+  if (!id) return null;
+  const cleanTitle = input.title?.replace(/\s+/g, " ").trim() || "";
+  const kindLabel = formatPaseoTabKindLabel(input.kind);
+  const shortId = input.kind === "commit" ? id.slice(0, 8) : id.length > 16 ? `${id.slice(0, 12)}…` : id;
+  const displayTitle = cleanTitle ? `${kindLabel} · ${cleanTitle.slice(0, 48)}` : `${kindLabel} · ${shortId}`;
+  const idField =
+    input.kind === "commit" ? "Commit SHA" : `${kindLabel} ID`;
+  const lines = [
+    `Paseo ${input.kind} reference:`,
+    `${idField}: ${id}`,
+    ...(input.parentAgentId?.trim() ? [`Parent Agent ID: ${input.parentAgentId.trim()}`] : []),
+    ...(cleanTitle ? [`Title: ${cleanTitle}`] : []),
+  ];
+  return {
+    kind: "agent_attachment",
+    attachment: {
+      type: "text",
+      mimeType: "text/plain",
+      title: displayTitle,
+      text: lines.join("\n"),
+    },
+  };
+}
+
+export function appendPaseoTabAttachment<T>(
+  current: readonly T[],
+  next: PaseoTabAgentAttachment,
+): T[] {
+  const nextParsed = parsePaseoTabReferenceText(next.attachment.text);
+  const duplicate = current.some((candidate) => {
+    const rec = asRecord(candidate);
+    if (!rec || rec.kind !== "agent_attachment") return false;
+    const wire = asRecord(rec.attachment);
+    if (wire?.type !== "text" || typeof wire.text !== "string") return false;
+    if (wire.text === next.attachment.text) return true;
+    if (!nextParsed) return false;
+    const prevParsed = parsePaseoTabReferenceText(wire.text);
+    return Boolean(prevParsed && prevParsed.kind === nextParsed.kind && prevParsed.id === nextParsed.id);
+  });
+  if (duplicate) return current as T[];
+  return [...current, next as unknown as T];
+}
+
+/**
+ * Parses Paseo's deterministic topbar tab `data-testid` (`workspace-tab-<id>`).
+ * Mirrors Paseo's `buildDeterministicWorkspaceTabId`.
+ */
+export function parseWorkspaceTabTestId(
+  testId: string,
+  title?: string,
+): ParsedDraggableTabTarget | null {
+  const prefix = "workspace-tab-";
+  if (!testId.startsWith(prefix)) return null;
+  const body = testId.slice(prefix.length);
+  if (!body || body.startsWith("modified-") || body.startsWith("tooltip-") || body.startsWith("close-")) {
+    return null;
+  }
+  const cleanTitle = title?.replace(/\s+/g, " ").trim() || undefined;
+  if (body.startsWith("agent_")) {
+    const id = body.slice("agent_".length);
+    return id ? { kind: "agent", id, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  if (body.startsWith("terminal_")) {
+    const id = body.slice("terminal_".length);
+    return id ? { kind: "terminal", id, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  if (body.startsWith("browser_")) {
+    const id = body.slice("browser_".length);
+    return id ? { kind: "browser", id, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  if (body.startsWith("provider_subagent_")) {
+    // Format: provider_subagent_<len1>_<parentAgentId>_<len2>_<subagentId>
+    const rest = body.slice("provider_subagent_".length);
+    const firstSep = rest.indexOf("_");
+    if (firstSep > 0) {
+      const len1 = Number.parseInt(rest.slice(0, firstSep), 10);
+      if (Number.isFinite(len1) && len1 > 0) {
+        const parentAgentId = rest.slice(firstSep + 1, firstSep + 1 + len1);
+        const afterParent = rest.slice(firstSep + 1 + len1 + 1);
+        const secondSep = afterParent.indexOf("_");
+        if (secondSep > 0) {
+          const len2 = Number.parseInt(afterParent.slice(0, secondSep), 10);
+          if (Number.isFinite(len2) && len2 > 0) {
+            const subagentId = afterParent.slice(secondSep + 1, secondSep + 1 + len2);
+            if (subagentId) {
+              return {
+                kind: "agent",
+                id: subagentId,
+                ...(parentAgentId ? { parentAgentId } : {}),
+                ...(cleanTitle ? { title: cleanTitle } : {}),
+              };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+  if (body.startsWith("commit_diff_")) {
+    const sha = body.slice("commit_diff_".length);
+    return sha ? { kind: "commit", id: sha, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  if (body.startsWith("setup_")) {
+    const wsId = body.slice("setup_".length);
+    return wsId ? { kind: "workspace", id: wsId, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  if (body.startsWith("file_")) {
+    const filePath = body.slice("file_".length);
+    return filePath ? { kind: "file", id: filePath, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  return null;
+}
+
+/** Parses Sidebarly's `data-sidebarly-drag-key` values (`agent:<id>`, `terminal:<id>`, `browser:<id>`). */
+export function parseSidebarlyDragKey(
+  dragKey: string,
+  title?: string,
+): ParsedDraggableTabTarget | null {
+  const cleanTitle = title?.replace(/\s+/g, " ").trim() || undefined;
+  if (dragKey.startsWith("agent:")) {
+    const id = dragKey.slice("agent:".length);
+    return id ? { kind: "agent", id, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  if (dragKey.startsWith("terminal:")) {
+    const id = dragKey.slice("terminal:".length);
+    return id ? { kind: "terminal", id, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  if (dragKey.startsWith("browser:")) {
+    const id = dragKey.slice("browser:".length);
+    return id ? { kind: "browser", id, ...(cleanTitle ? { title: cleanTitle } : {}) } : null;
+  }
+  return null;
+}
+
 function parseSinglePromptAttachmentBlock(block: string): WireTextAttachment | null {
   const trimmed = block.trim();
   if (!trimmed) return null;
@@ -305,6 +579,27 @@ function parseSinglePromptAttachmentBlock(block: string): WireTextAttachment | n
       title,
       text: trimmed,
     };
+  }
+  const pathRef = parsePathReferenceText(trimmed);
+  if (pathRef) {
+    return {
+      type: "text",
+      mimeType: "text/plain",
+      title: baseNameOf(pathRef.path),
+      text: trimmed,
+    };
+  }
+  const tabRef = parsePaseoTabReferenceText(trimmed);
+  if (tabRef) {
+    const built = buildPaseoTabAttachment(tabRef);
+    return built
+      ? {
+          type: "text",
+          mimeType: "text/plain",
+          title: built.attachment.title,
+          text: trimmed,
+        }
+      : null;
   }
   const wsMatch = WORKSPACE_FILE_BLOCK_RE.exec(trimmed);
   if (wsMatch?.[1]) {
@@ -497,6 +792,57 @@ function describeWireAgentAttachment(
           "quote",
           subtitle,
           quote.source,
+          `#${num}`,
+          String(num),
+        ],
+      };
+    }
+
+    const pathRef = parsePathReferenceText(text);
+    if (pathRef) {
+      const label = stringOrEmpty(wire.title) || baseNameOf(pathRef.path);
+      const isFolder = pathRef.kind === "folder";
+      const tag =
+        pathRef.kind === "app"
+          ? "App"
+          : pathRef.kind === "folder"
+            ? "Folder"
+            : extensionBadge(label) ?? "Path";
+      return {
+        id: `path-ref:${pathRef.kind}:${num}`,
+        index: num,
+        label,
+        detail: `#${num} · ${pathRef.path}`,
+        disambiguationPath: pathRef.path,
+        pillTooltip: pathRef.path,
+        tag,
+        icon: isFolder ? "directory" : "file",
+        tone: isFolder ? "directory" : "file",
+        searchFields: [label, pathRef.path, pathRef.kind, tag, `#${num}`, String(num)],
+      };
+    }
+
+    const tabRef = parsePaseoTabReferenceText(text);
+    if (tabRef) {
+      const kindLabel = formatPaseoTabKindLabel(tabRef.kind);
+      const label = stringOrEmpty(wire.title) || `${kindLabel} · ${tabRef.id}`;
+      const subtitle = formatPaseoTabSubtitle(tabRef);
+      return {
+        id: `paseo-tab:${tabRef.kind}:${tabRef.id}:${num}`,
+        index: num,
+        label,
+        detail: `#${num} · ${subtitle}`,
+        pillTooltip: `${kindLabel}: ${tabRef.id}${tabRef.title ? ` (${tabRef.title})` : ""}`,
+        tag: kindLabel,
+        icon: "plugin",
+        tone: "plugin",
+        searchFields: [
+          label,
+          tabRef.id,
+          tabRef.kind,
+          kindLabel,
+          tabRef.title ?? "",
+          tabRef.parentAgentId ?? "",
           `#${num}`,
           String(num),
         ],

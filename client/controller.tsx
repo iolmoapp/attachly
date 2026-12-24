@@ -33,8 +33,12 @@ import {
   extractWorkspacePathFromAttachment,
   filterAttachmentMentionItems,
   findActiveAtMention,
+  formatPaseoTabKindLabel,
+  formatPaseoTabSubtitle,
   formatQuoteSubtitle,
   parseMessageQuoteText,
+  parsePaseoTabReferenceText,
+  parsePathReferenceText,
   parseWorkspaceFileWireAttachment,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
@@ -42,6 +46,8 @@ import {
   type AttachmentMentionItem,
   type MentionRange,
   type MessageQuoteSource,
+  type ParsedPaseoTabRef,
+  type PathReferenceKind,
   type PillDescriptor,
 } from "../shared/mentions";
 import {
@@ -68,6 +74,7 @@ import {
 import { AttachlyRichComposerInput } from "./rich-editor";
 import { installSelectionQuoteController } from "./selection-quote";
 import { installAttachlyStyles } from "./styles";
+import { installUniversalDropController } from "./universal-drop";
 
 type JsxFn = (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
 
@@ -233,11 +240,18 @@ interface RestoredWorkspaceDisplayInfo {
   isFolder: boolean;
 }
 
+interface CustomTextAttachmentDisplayInfo {
+  type: string;
+  subtitle: string;
+  iconName: string;
+}
+
 interface ComposerEditorContextValue {
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   activeMention: MentionRange | null;
   lastInsertedPillEndRef: { current: number | null };
   restoredWorkspaceByTitle: ReadonlyMap<string, RestoredWorkspaceDisplayInfo>;
+  customAttachmentByTitle: ReadonlyMap<string, CustomTextAttachmentDisplayInfo>;
 }
 
 interface UserMessageContextValue {
@@ -245,6 +259,7 @@ interface UserMessageContextValue {
   hasAttachments: boolean;
   folderByTitle: ReadonlyMap<string, string>;
   quoteSourceByTitle: ReadonlyMap<string, MessageQuoteSource>;
+  customAttachmentByTitle: ReadonlyMap<string, CustomTextAttachmentDisplayInfo>;
 }
 
 interface AssistantFileLinkContextValue {
@@ -539,6 +554,54 @@ function mergeRecoveredTextAttachments(
     merged.push(att);
   }
   return merged;
+}
+
+function iconNameForPathRef(kind: PathReferenceKind): string {
+  if (kind === "app") return "AppWindow";
+  if (kind === "folder") return "Folder";
+  return "File";
+}
+
+function typeLabelForPathRef(kind: PathReferenceKind): string {
+  if (kind === "app") return "App";
+  if (kind === "folder") return "Folder";
+  return "Path";
+}
+
+function iconNameForPaseoTabRef(ref: ParsedPaseoTabRef): string {
+  switch (ref.kind) {
+    case "agent":
+      return "Bot";
+    case "terminal":
+      return "Terminal";
+    case "browser":
+      return "Globe";
+    case "workspace":
+      return "FolderGit2";
+    case "commit":
+      return "GitCommitHorizontal";
+  }
+}
+
+function describeCustomTextAttachment(wire: Record<string, unknown>): CustomTextAttachmentDisplayInfo | null {
+  if (wire.type !== "text" || typeof wire.text !== "string") return null;
+  const pathRef = parsePathReferenceText(wire.text);
+  if (pathRef) {
+    return {
+      type: typeLabelForPathRef(pathRef.kind),
+      subtitle: pathRef.path,
+      iconName: iconNameForPathRef(pathRef.kind),
+    };
+  }
+  const tabRef = parsePaseoTabReferenceText(wire.text);
+  if (tabRef) {
+    return {
+      type: formatPaseoTabKindLabel(tabRef.kind),
+      subtitle: formatPaseoTabSubtitle(tabRef),
+      iconName: iconNameForPaseoTabRef(tabRef),
+    };
+  }
+  return null;
 }
 
 function registerQuotesFromAttachments(attachments: readonly unknown[]): void {
@@ -875,24 +938,32 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       };
     }, [activeMention, handleSelect, options, ourVisible, selectedIndex, status]);
 
-    const restoredWorkspaceByTitle = useMemo(() => {
-      const map = new Map<string, RestoredWorkspaceDisplayInfo>();
-      if (folderVersion < 0) return map;
+    const { restoredWorkspaceByTitle, customAttachmentByTitle } = useMemo(() => {
+      const wsMap = new Map<string, RestoredWorkspaceDisplayInfo>();
+      const customMap = new Map<string, CustomTextAttachmentDisplayInfo>();
+      if (folderVersion < 0) {
+        return { restoredWorkspaceByTitle: wsMap, customAttachmentByTitle: customMap };
+      }
       for (const att of rawAttachments) {
         const rec = asRecord(att);
         if (!rec || rec.kind !== "agent_attachment") continue;
         const wire = asRecord(rec.attachment);
         if (!wire) continue;
-        const parsedWs = parseWorkspaceFileWireAttachment(wire);
-        if (!parsedWs) continue;
         const title = typeof wire.title === "string" ? wire.title.trim() : "";
         if (!title) continue;
+        const customInfo = describeCustomTextAttachment(wire);
+        if (customInfo) {
+          customMap.set(title, customInfo);
+          continue;
+        }
+        const parsedWs = parseWorkspaceFileWireAttachment(wire);
+        if (!parsedWs) continue;
         const isFolder =
           parsedWs.startLine === undefined &&
           (isAttachedFolder(parsedWs.path) || parsedWs.path.endsWith("/"));
-        map.set(title, { path: parsedWs.path, subtitle: parsedWs.subtitle, isFolder });
+        wsMap.set(title, { path: parsedWs.path, subtitle: parsedWs.subtitle, isFolder });
       }
-      return map;
+      return { restoredWorkspaceByTitle: wsMap, customAttachmentByTitle: customMap };
     }, [folderVersion, rawAttachments]);
 
     const editorCtx = useMemo<ComposerEditorContextValue>(
@@ -901,8 +972,9 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         activeMention,
         lastInsertedPillEndRef,
         restoredWorkspaceByTitle,
+        customAttachmentByTitle,
       }),
-      [activeMention, pillLookup, restoredWorkspaceByTitle],
+      [activeMention, customAttachmentByTitle, pillLookup, restoredWorkspaceByTitle],
     );
 
     const innerEl = renderOrig(OrigType, {
@@ -1008,17 +1080,23 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       }
     }, [recovered]);
 
-    const { folderByTitle, quoteSourceByTitle } = useMemo(() => {
+    const { folderByTitle, quoteSourceByTitle, customAttachmentByTitle } = useMemo(() => {
       const folders = new Map<string, string>();
       const quotes = new Map<string, MessageQuoteSource>();
+      const custom = new Map<string, CustomTextAttachmentDisplayInfo>();
       if (folderVersion < 0) {
-        return { folderByTitle: folders, quoteSourceByTitle: quotes };
+        return { folderByTitle: folders, quoteSourceByTitle: quotes, customAttachmentByTitle: custom };
       }
       for (const att of effectiveAttachments) {
         const rec = asRecord(att);
         if (!rec) continue;
         const title = typeof rec.title === "string" ? rec.title.trim() : "";
         if (!title) continue;
+        const customInfo = describeCustomTextAttachment(rec);
+        if (customInfo) {
+          custom.set(title, customInfo);
+          continue;
+        }
         const parsedWs = parseWorkspaceFileWireAttachment(rec);
         if (
           parsedWs &&
@@ -1035,7 +1113,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
           }
         }
       }
-      return { folderByTitle: folders, quoteSourceByTitle: quotes };
+      return { folderByTitle: folders, quoteSourceByTitle: quotes, customAttachmentByTitle: custom };
     }, [effectiveAttachments, folderVersion]);
 
     const pillLookup = useMemo(
@@ -1050,8 +1128,9 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         hasAttachments: images.length > 0 || effectiveAttachments.length > 0,
         folderByTitle,
         quoteSourceByTitle,
+        customAttachmentByTitle,
       }),
-      [effectiveAttachments.length, folderByTitle, images.length, pillLookup, quoteSourceByTitle],
+      [customAttachmentByTitle, effectiveAttachments.length, folderByTitle, images.length, pillLookup, quoteSourceByTitle],
     );
 
     const nextProps =
@@ -1530,6 +1609,20 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
             entry.type === "" ||
             entry.type === undefined)
         ) {
+          const customInfo = editorCtx?.customAttachmentByTitle.get(entry.title.trim());
+          if (customInfo) {
+            changed = true;
+            return {
+              ...entry,
+              type: customInfo.type,
+              detail: customInfo.subtitle,
+              kind: { type: "file", fileType: customInfo.type },
+              lead: {
+                type: "icon",
+                icon: origJsx(MutedIcon, { name: customInfo.iconName, size: 14 }),
+              },
+            };
+          }
           const restoredWs = editorCtx?.restoredWorkspaceByTitle.get(entry.title.trim());
           if (restoredWs) {
             changed = true;
@@ -1567,7 +1660,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         return entry;
       });
       return changed ? next : entries;
-    }, [editorCtx?.restoredWorkspaceByTitle, entries, folderVersion]);
+    }, [editorCtx?.customAttachmentByTitle, editorCtx?.restoredWorkspaceByTitle, entries, folderVersion]);
 
     return renderOrig(OrigType, { ...rest, entries: enhancedEntries });
   }
@@ -1596,6 +1689,13 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     }
     if (subtitle === "Text" && typeof rest.title === "string") {
       const trimmedTitle = rest.title.trim();
+      const customInfo =
+        editorCtx?.customAttachmentByTitle.get(trimmedTitle) ??
+        msgCtx?.customAttachmentByTitle.get(trimmedTitle);
+      if (customInfo) {
+        const customIcon = origJsx(MutedIcon, { name: customInfo.iconName, size: 14 });
+        return origJsx(OrigType, { ...rest, subtitle: customInfo.subtitle, icon: customIcon });
+      }
       const restoredWs = editorCtx?.restoredWorkspaceByTitle.get(trimmedTitle);
       if (restoredWs) {
         if (restoredWs.isFolder) {
@@ -1855,7 +1955,9 @@ export function installAttachlyController(): () => void {
   if (state.refCount === 0 && !state.disposeSideEffects) {
     const disposeStyles = installAttachlyStyles();
     const disposeSelectionQuote = installSelectionQuoteController();
+    const disposeUniversalDrop = installUniversalDropController();
     state.disposeSideEffects = () => {
+      disposeUniversalDrop();
       disposeSelectionQuote();
       disposeStyles();
     };

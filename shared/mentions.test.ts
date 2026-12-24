@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   appendMessageQuoteAttachment,
+  appendPaseoTabAttachment,
+  appendPathReferenceAttachment,
   applyAttachmentRemovalToText,
   applyAttachmentTagReplacement,
   buildAttachmentMentionItems,
   buildComposerPillLookup,
   buildMessageQuoteAttachment,
   buildMessageQuoteTitle,
+  buildPaseoTabAttachment,
+  buildPathReferenceAttachment,
   buildSentMessagePillLookup,
   computePillArrowTarget,
   computePillBackspaceDeletion,
@@ -18,9 +22,14 @@ import {
   findActiveAtMention,
   findPillRanges,
   hasActiveSlashCommand,
+  isMacAppBundlePath,
   nextMessageQuoteNumber,
   parseMessageQuoteText,
+  parsePaseoTabReferenceText,
+  parsePathReferenceText,
   parsePromptTextAttachmentSuffix,
+  parseSidebarlyDragKey,
+  parseWorkspaceTabTestId,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
 } from "./mentions.ts";
@@ -557,4 +566,137 @@ test("dragged single-line and line-range workspace files tag consistently and su
   assert.ok(split);
   assert.equal(split.cleanText, "Check @package.json:4 and @controller.tsx:10-20");
   assert.equal(split.attachments.length, 2);
+});
+
+test("macOS app bundles and unsupported OS items attach as lightweight path references", () => {
+  assert.equal(isMacAppBundlePath("/Applications/Safari.app"), true);
+  assert.equal(isMacAppBundlePath("/Applications/Xcode.app/"), true);
+  assert.equal(isMacAppBundlePath("/Users/me/project.xcodeproj"), true);
+  assert.equal(isMacAppBundlePath("/Users/me/notes.txt"), false);
+
+  const appAtt = buildPathReferenceAttachment({
+    path: "/Applications/Paseo.app",
+    kind: "app",
+  });
+  assert.ok(appAtt);
+  assert.equal(appAtt.attachment.title, "Paseo.app");
+  assert.equal(appAtt.attachment.text, "Path reference (app): /Applications/Paseo.app");
+  assert.deepEqual(parsePathReferenceText(appAtt.attachment.text), {
+    kind: "app",
+    path: "/Applications/Paseo.app",
+  });
+
+  // Deduplicates identical path references.
+  const list1 = appendPathReferenceAttachment([], appAtt);
+  const list2 = appendPathReferenceAttachment(list1, appAtt);
+  assert.equal(list2.length, 1);
+
+  // Generates clean @ mention item & survives prompt suffix recovery.
+  const items = buildAttachmentMentionItems(list2, new Set());
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.label, "Paseo.app");
+  assert.equal(items[0]!.tag, "App");
+  assert.equal(items[0]!.insertToken, "@Paseo.app");
+
+  const recovered = extractPromptTextAttachments(
+    "Inspect @Paseo.app",
+    "Inspect @Paseo.app\n\nPath reference (app): /Applications/Paseo.app",
+  );
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0]!.title, "Paseo.app");
+  assert.equal(recovered[0]!.text, "Path reference (app): /Applications/Paseo.app");
+});
+
+test("Paseo topbar and sidebar tabs parse and attach as agent/terminal/browser references", () => {
+  assert.deepEqual(parseWorkspaceTabTestId("workspace-tab-agent_ag-123", "Fix build"), {
+    kind: "agent",
+    id: "ag-123",
+    title: "Fix build",
+  });
+  assert.deepEqual(parseWorkspaceTabTestId("workspace-tab-terminal_term-9", "zsh"), {
+    kind: "terminal",
+    id: "term-9",
+    title: "zsh",
+  });
+  assert.deepEqual(parseWorkspaceTabTestId("workspace-tab-browser_br-42", "Docs"), {
+    kind: "browser",
+    id: "br-42",
+    title: "Docs",
+  });
+  assert.deepEqual(
+    parseWorkspaceTabTestId("workspace-tab-provider_subagent_6_parent_3_sub", "Worker"),
+    {
+      kind: "agent",
+      id: "sub",
+      parentAgentId: "parent",
+      title: "Worker",
+    },
+  );
+  assert.deepEqual(parseWorkspaceTabTestId("workspace-tab-file_src/index.ts", "index.ts"), {
+    kind: "file",
+    id: "src/index.ts",
+    title: "index.ts",
+  });
+  assert.equal(parseWorkspaceTabTestId("workspace-tab-modified-agent_ag-123"), null);
+
+  assert.deepEqual(parseSidebarlyDragKey("agent:ag-123", "Chat"), {
+    kind: "agent",
+    id: "ag-123",
+    title: "Chat",
+  });
+  assert.deepEqual(parseSidebarlyDragKey("terminal:term-7"), {
+    kind: "terminal",
+    id: "term-7",
+  });
+  assert.deepEqual(parseSidebarlyDragKey("browser:br-1"), {
+    kind: "browser",
+    id: "br-1",
+  });
+
+  const agentAtt = buildPaseoTabAttachment({
+    kind: "agent",
+    id: "ag-123",
+    title: "Fix build",
+  });
+  const termAtt = buildPaseoTabAttachment({
+    kind: "terminal",
+    id: "term-9",
+    title: "zsh",
+  });
+  const browserAtt = buildPaseoTabAttachment({
+    kind: "browser",
+    id: "br-42",
+    title: "localhost:3000",
+  });
+  assert.ok(agentAtt && termAtt && browserAtt);
+  assert.deepEqual(parsePaseoTabReferenceText(agentAtt.attachment.text), {
+    kind: "agent",
+    id: "ag-123",
+    title: "Fix build",
+  });
+  assert.deepEqual(parsePaseoTabReferenceText(termAtt.attachment.text), {
+    kind: "terminal",
+    id: "term-9",
+    title: "zsh",
+  });
+  assert.deepEqual(parsePaseoTabReferenceText(browserAtt.attachment.text), {
+    kind: "browser",
+    id: "br-42",
+    title: "localhost:3000",
+  });
+
+  // Deduplicates by (kind, id).
+  const attached = appendPaseoTabAttachment(
+    appendPaseoTabAttachment(appendPaseoTabAttachment([], agentAtt), agentAtt),
+    browserAtt,
+  );
+  assert.equal(attached.length, 2);
+
+  // Recovers both path references and Paseo tab references together after reload/fork.
+  const suffix = `${agentAtt.attachment.text}\n\n${browserAtt.attachment.text}\n\nPath reference (app): /Applications/Safari.app`;
+  const parsedSuffix = parsePromptTextAttachmentSuffix(suffix);
+  assert.equal(parsedSuffix.length, 3);
+  assert.equal(parsedSuffix[0]!.title, "Agent · Fix build");
+  assert.equal(parsedSuffix[1]!.title, "Browser · localhost:3000");
+  assert.equal(parsedSuffix[2]!.title, "Safari.app");
 });
