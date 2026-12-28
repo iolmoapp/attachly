@@ -27,12 +27,12 @@ const QUOTE_POSITION_OPTIONS: readonly {
   {
     value: "below",
     label: "Below selection",
-    detail: "Default — stays clear of mobile OS text-selection menus above highlighted text",
+    detail: "Default — keeps the floating desktop/web button below highlighted text (avoids mobile web browser menus)",
   },
   {
     value: "above",
     label: "Above selection",
-    detail: "Anchors the floating button above the first line of highlighted text",
+    detail: "Anchors the floating desktop/web button above the first line of highlighted text",
   },
 ];
 
@@ -310,11 +310,12 @@ export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <View style={styles.settingBody}>
             <View style={styles.settingHeader}>
-              <Text style={styles.settingTitle}>Floating button placement</Text>
+              <Text style={styles.settingTitle}>Floating button placement (desktop & web)</Text>
               <Text style={styles.settingDescription}>
                 Choose where the floating Add to chat button appears when you highlight message text
-                on desktop and web. On native iOS and Android, Add to chat appears inside the OS
-                selection menu on assistant replies and the message actions row on user messages.
+                on desktop and web browsers. On the native iOS and Android app, Add to chat is placed
+                inside the native OS text-selection menu (Android/iOS controls whether that menu sits
+                above or below the highlight).
               </Text>
             </View>
             <View style={styles.choiceRow}>

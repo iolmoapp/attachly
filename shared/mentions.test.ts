@@ -25,9 +25,11 @@ import {
   filterAttachmentMentionItems,
   findActiveAtMention,
   findPillRanges,
+  formatNativePillSpaces,
   hasActiveSlashCommand,
   isMacAppBundlePath,
   mapPillsToMeasuredLines,
+  NATIVE_PILL_SPACE,
   nextMessageQuoteNumber,
   parseColorRgb,
   parseMessageQuoteText,
@@ -38,6 +40,7 @@ import {
   parseWorkspaceTabTestId,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
+  stripNativePillSpaces,
   stripQuotesFromKnownPills,
 } from "./mentions.ts";
 import { attachlySettings } from "./settings.ts";
@@ -1123,4 +1126,51 @@ test("cold-start plugin_resource quote attachments number contiguously, deduplic
   const pills = findPillRanges("Fix @quote-1 please", lookup);
   assert.equal(pills.length, 1);
   assert.equal(pills[0]?.displayLabel, "@quote-1");
+});
+
+test("formatNativePillSpaces widens boundary spaces 1-to-1 around mobile pills without touching internal spaces or lengths", () => {
+  const attachments = [
+    {
+      kind: "image",
+      metadata: {
+        id: "img-a",
+        mimeType: "image/jpeg",
+        fileName: "1000063064.jpg",
+      },
+    },
+    {
+      kind: "image",
+      metadata: {
+        id: "img-b",
+        mimeType: "image/png",
+        fileName: "Screenshot 2026-12-28 alle 21.43.30.png",
+      },
+    },
+  ];
+  const items = buildAttachmentMentionItems(attachments, new Set());
+  const lookup = buildComposerPillLookup(items);
+
+  const canonical =
+    "on mobile @1000063064.jpg there, on mac @Screenshot 2026-12-28 alle 21.43.30.png there";
+  const pills = findPillRanges(canonical, lookup);
+  const spaced = formatNativePillSpaces(canonical, pills);
+
+  // Strict 1-to-1 length invariance keeps cursor offsets & pill ranges identical.
+  assert.equal(spaced.length, canonical.length);
+  assert.equal(
+    spaced,
+    `on mobile${NATIVE_PILL_SPACE}@1000063064.jpg${NATIVE_PILL_SPACE}there, on mac${NATIVE_PILL_SPACE}@Screenshot 2026-12-28 alle 21.43.30.png${NATIVE_PILL_SPACE}there`,
+  );
+  // Stripping restores exact canonical ASCII spaces.
+  assert.equal(stripNativePillSpaces(spaced), canonical);
+
+  // Adjacent pills widen their shared separating space cleanly.
+  const adjacent = "@1000063064.jpg @Screenshot 2026-12-28 alle 21.43.30.png ";
+  const adjPills = findPillRanges(adjacent, lookup);
+  const adjSpaced = formatNativePillSpaces(adjacent, adjPills);
+  assert.equal(
+    adjSpaced,
+    `@1000063064.jpg${NATIVE_PILL_SPACE}@Screenshot 2026-12-28 alle 21.43.30.png${NATIVE_PILL_SPACE}`,
+  );
+  assert.equal(stripNativePillSpaces(adjSpaced), adjacent);
 });

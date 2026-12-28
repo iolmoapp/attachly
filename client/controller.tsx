@@ -241,67 +241,6 @@ function MutedIcon({ name, size }: { name: string; size: number }) {
   );
 }
 
-const NATIVE_QUOTE_BTN_STYLE = {
-  width: 24,
-  height: 24,
-  alignItems: "center" as const,
-  justifyContent: "center" as const,
-  borderRadius: 6,
-};
-
-function NativeQuoteMessageButton({
-  messageText,
-  agentId,
-  serverId,
-}: {
-  messageText: string;
-  agentId?: string;
-  serverId?: string;
-}) {
-  const [added, setAdded] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
-
-  const handlePress = useCallback(() => {
-    const ok = addQuoteToLiveComposer({
-      text: messageText,
-      source: "user",
-      agentId,
-      serverId,
-    });
-    if (!ok) return;
-    setAdded(true);
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      setAdded(false);
-    }, 900);
-  }, [agentId, messageText, serverId]);
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="Add to chat"
-      hitSlop={6}
-      onPress={handlePress}
-      style={({ pressed }) => [NATIVE_QUOTE_BTN_STYLE, { opacity: pressed ? 0.55 : 1 }]}
-    >
-      <Icon
-        name={added ? "Check" : "MessageSquarePlus"}
-        size={14}
-        color={added ? "#22c55e" : FALLBACK_MUTED_ICON_COLOR}
-      />
-    </Pressable>
-  );
-}
-
 interface RestoredWorkspaceDisplayInfo {
   path: string;
   subtitle: string;
@@ -368,7 +307,6 @@ const AttachlyInsideNativeComposerInputCtx = createContext<boolean>(false);
 const AttachlyInsideComposerObserverCtx = createContext<boolean>(false);
 const AttachlyAnchorAttachmentsCtx = createContext<AnchorAttachmentsContextValue | null>(null);
 const AttachlyUserMessageCtx = createContext<UserMessageContextValue | null>(null);
-const AttachlyInsideTrailingRowCtx = createContext<boolean>(false);
 const AttachlyAssistantMessageCtx = createContext<AssistantMessageContextValue | null>(null);
 const AttachlyPluginTimelineCtx = createContext<{ serverId?: string; agentId?: string } | null>(null);
 const AttachlyInsidePressableCtx = createContext<boolean>(false);
@@ -655,10 +593,6 @@ function isNativeEnrichedMarkdownProps(props: Record<string, unknown>): boolean 
       ("markdownStyle" in props || "uniProps" in props) &&
       !("onContextMenuItemPress" in props),
   );
-}
-
-function isNativeUserMessageTrailingRowProps(props: Record<string, unknown>): boolean {
-  return Platform.OS !== "web" && props.testID === "user-message-trailing-row" && "children" in props;
 }
 
 function isNativePluginTimelineItemProps(props: Record<string, unknown>): boolean {
@@ -1718,31 +1652,6 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     });
   }
 
-  function AttachlyUserMessageTrailingRowBridge(rawProps: Record<string, unknown>) {
-    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
-    const msgCtx = useContext(AttachlyUserMessageCtx);
-    const alreadyInside = useContext(AttachlyInsideTrailingRowCtx);
-    if (alreadyInside || !msgCtx || msgCtx.messageText.trim().length === 0) {
-      return renderOrig(OrigType, rest);
-    }
-    const quoteBtn = origJsx(
-      NativeQuoteMessageButton,
-      {
-        messageText: msgCtx.messageText,
-        agentId: msgCtx.agentId,
-        serverId: msgCtx.serverId,
-      },
-      "attachly-native-quote-user-msg",
-    );
-    const nextChildren = Array.isArray(rest.children)
-      ? [...rest.children, quoteBtn]
-      : [rest.children, quoteBtn];
-    return origJsx(AttachlyInsideTrailingRowCtx.Provider, {
-      value: true,
-      children: renderOrig(OrigType, { ...rest, children: nextChildren }),
-    });
-  }
-
   function AttachlyPluginTimelineBridge(rawProps: Record<string, unknown>) {
     const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
       __attachlyOrigType: unknown;
@@ -2504,12 +2413,10 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyNativeMarkdownQuoteBridge,
     AttachlyUserMessageBridge,
     AttachlyUserMessageTextBridge,
-    AttachlyUserMessageTrailingRowBridge,
     AttachlyPluginTimelineBridge,
     AttachlyNativeCleanlyMarkdownBridge,
     AttachlyNativePluginPressableBridge,
     AttachlyNativePluginTextBridge,
-    NativeQuoteMessageButton,
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
@@ -2536,7 +2443,6 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyNativeMarkdownQuoteBridge,
     AttachlyUserMessageBridge,
     AttachlyUserMessageTextBridge,
-    AttachlyUserMessageTrailingRowBridge,
     AttachlyPluginTimelineBridge,
     AttachlyNativeCleanlyMarkdownBridge,
     AttachlyNativePluginPressableBridge,
@@ -2649,14 +2555,6 @@ export function installAttachlyController(): () => void {
           if (isUserMessageTextProps(props)) {
             return origJsx(
               wrappers.AttachlyUserMessageTextBridge,
-              { ...props, __attachlyOrigType: type },
-              resolvedKey,
-            );
-          }
-
-          if (isNativeUserMessageTrailingRowProps(props)) {
-            return origJsx(
-              wrappers.AttachlyUserMessageTrailingRowBridge,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );

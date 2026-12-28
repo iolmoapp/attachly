@@ -1782,12 +1782,24 @@ export function mapPillsToMeasuredLines(
       // Trim trailing wrap whitespace on a pill that continues onto the next line so the pill border
       // hugs the last visible word instead of extending over an invisible line-end space.
       if (pill.end > lineEnd) {
-        while (sliceEnd > sliceStart && (lineText[sliceEnd - 1] === " " || lineText[sliceEnd - 1] === "\t")) {
+        while (
+          sliceEnd > sliceStart &&
+          (lineText[sliceEnd - 1] === " " ||
+            lineText[sliceEnd - 1] === "\t" ||
+            lineText[sliceEnd - 1] === "\u2002" ||
+            lineText[sliceEnd - 1] === "\u2003")
+        ) {
           sliceEnd -= 1;
         }
       }
       if (pill.start < lineStart) {
-        while (sliceStart < sliceEnd && (lineText[sliceStart] === " " || lineText[sliceStart] === "\t")) {
+        while (
+          sliceStart < sliceEnd &&
+          (lineText[sliceStart] === " " ||
+            lineText[sliceStart] === "\t" ||
+            lineText[sliceStart] === "\u2002" ||
+            lineText[sliceStart] === "\u2003")
+        ) {
           sliceStart += 1;
         }
       }
@@ -2361,4 +2373,48 @@ export function stripQuotesFromKnownPills(input: {
     selection: { start: nextStart, end: Math.max(nextStart, nextEnd) },
     changed: out !== text,
   };
+}
+
+/**
+ * 1-to-1 wide space (EM SPACE) substituted strictly for ASCII spaces immediately adjacent to pills
+ * on native mobile so rounded pill borders have Mac-like outer breathing room without shifting
+ * string lengths, cursor offsets, or canonical submitted text.
+ */
+export const NATIVE_PILL_SPACE = "\u2003";
+const NATIVE_PILL_SPACE_RE = /[\u2002\u2003]/g;
+
+export function stripNativePillSpaces(text: string): string {
+  if (!text || (!text.includes("\u2003") && !text.includes("\u2002"))) return text;
+  return text.replace(NATIVE_PILL_SPACE_RE, " ");
+}
+
+export function formatNativePillSpaces(
+  text: string,
+  pills: readonly Pick<PillRange, "start" | "end">[],
+): string {
+  if (!text || pills.length === 0) return stripNativePillSpaces(text);
+  const canonical = stripNativePillSpaces(text);
+  const chars = Array.from(canonical);
+  // Keep 1-to-1 UTF-16 code unit indexing by mutating only BMP space characters via slice assembly.
+  const widenPositions = new Set<number>();
+  for (const pill of pills) {
+    if (pill.start > 0 && canonical[pill.start - 1] === " ") {
+      widenPositions.add(pill.start - 1);
+    }
+    if (pill.end < canonical.length && canonical[pill.end] === " ") {
+      widenPositions.add(pill.end);
+    }
+  }
+  if (widenPositions.size === 0) return canonical;
+  void chars;
+  let out = "";
+  let prev = 0;
+  const sorted = Array.from(widenPositions).sort((a, b) => a - b);
+  for (const pos of sorted) {
+    if (pos > prev) out += canonical.slice(prev, pos);
+    out += NATIVE_PILL_SPACE;
+    prev = pos + 1;
+  }
+  if (prev < canonical.length) out += canonical.slice(prev);
+  return out;
 }

@@ -28,7 +28,9 @@ import {
   computeNativePillBackspaceEdit,
   detectThemeModeFromForeground,
   findPillRanges,
+  formatNativePillSpaces,
   mapPillsToMeasuredLines,
+  stripNativePillSpaces,
   stripQuotesFromKnownPills,
   type MeasuredTextLine,
   type MentionRange,
@@ -80,7 +82,7 @@ export interface NativeMessageTextProps {
 const INVISIBLE_NATIVE_TEXT_COLOR = "rgba(0, 0, 0, 0.005)";
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_SNAPSHOT = () => "";
-const CLIP_BLEED_X = 5;
+const CLIP_BLEED_X = 8;
 const CLIP_BLEED_Y = 3;
 
 const NATIVE_PILL_PALETTE = {
@@ -149,9 +151,9 @@ function buildRoundedPillBoxStyle(palette: { fill: string; border: string }): Vi
     borderColor: palette.border,
     borderWidth: 1,
     borderRadius: 6,
-    paddingHorizontal: 3,
-    // 1px border + 3px padding on each side = 4px overhang; -4px margin keeps horizontal advance exact.
-    marginHorizontal: -4,
+    paddingHorizontal: 5,
+    // 1px border + 5px padding on each side = 6px overhang; -6px margin keeps horizontal advance exact.
+    marginHorizontal: -6,
     paddingVertical: Platform.OS === "ios" ? 1 : 0,
   };
 }
@@ -243,7 +245,8 @@ export const AttachlyNativeComposerInput = forwardRef<
     ...rest
   } = props;
 
-  const initialValue = typeof rest.initialValue === "string" ? rest.initialValue : "";
+  const initialValue =
+    typeof rest.initialValue === "string" ? stripNativePillSpaces(rest.initialValue) : "";
   const multiline = rest.multiline !== false;
   const allowFontScaling =
     typeof rest.allowFontScaling === "boolean" ? rest.allowFontScaling : undefined;
@@ -257,6 +260,16 @@ export const AttachlyNativeComposerInput = forwardRef<
     start: initialValue.length,
     end: initialValue.length,
   });
+  const initialFormattedRef = useRef<string | null>(null);
+  if (initialFormattedRef.current === null) {
+    const initialPills =
+      initialValue.length > 0 && pillLookup.size > 0
+        ? findPillRanges(initialValue, pillLookup, { activeMention })
+        : [];
+    initialFormattedRef.current = formatNativePillSpaces(initialValue, initialPills);
+  }
+  const nativeTextRef = useRef<string>(initialFormattedRef.current);
+  const skipEchoTextRef = useRef<string | null>(null);
   const [localText, setLocalText] = useState<string>(initialValue);
   const [scrollOffsetY, setScrollOffsetY] = useState<number>(0);
   const [inputHeight, setInputHeight] = useState<number>(0);
@@ -267,7 +280,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     textSource ? textSource.getSnapshot : EMPTY_SNAPSHOT,
     textSource ? textSource.getSnapshot : EMPTY_SNAPSHOT,
   );
-  const liveText = textSource ? syncedExternalText : localText;
+  const liveText = stripNativePillSpaces(textSource ? syncedExternalText : localText);
 
   const liveTextRef = useRef<string>(liveText);
   liveTextRef.current = liveText;
@@ -308,10 +321,14 @@ export const AttachlyNativeComposerInput = forwardRef<
       selection: selectionRef.current,
     });
     if (!normalized.changed) return;
+    const nextPills = findPillRanges(normalized.text, pillLookup, { activeMention });
+    const nextDisplay = formatNativePillSpaces(normalized.text, nextPills);
     liveTextRef.current = normalized.text;
+    nativeTextRef.current = nextDisplay;
+    skipEchoTextRef.current = nextDisplay;
     selectionRef.current = normalized.selection;
     if (!textSource) setLocalText(normalized.text);
-    innerRef.current?.replaceText(normalized.text, normalized.selection);
+    innerRef.current?.replaceText(nextDisplay, normalized.selection);
     onChangeTextRef.current?.(normalized.text);
   }, [activeMention, liveText, pillLookup, textSource]);
 
@@ -326,6 +343,16 @@ export const AttachlyNativeComposerInput = forwardRef<
       if (sel && typeof sel.start === "number" && typeof sel.end === "number") {
         selectionRef.current = { start: sel.start, end: sel.end };
       }
+      if (typeof event?.nativeEvent?.text === "string") {
+        const cleaned = stripNativePillSpaces(event.nativeEvent.text);
+        if (cleaned !== event.nativeEvent.text) {
+          onSelectionChangeRef.current?.({
+            ...event,
+            nativeEvent: { ...event.nativeEvent, text: cleaned },
+          });
+          return;
+        }
+      }
       onSelectionChangeRef.current?.(event);
     },
     [],
@@ -337,26 +364,37 @@ export const AttachlyNativeComposerInput = forwardRef<
       focus: () => innerRef.current?.focus(),
       blur: () => innerRef.current?.blur(),
       isFocused: () => innerRef.current?.isFocused() ?? false,
-      getText: () => innerRef.current?.getText() ?? liveTextRef.current,
+      getText: () => stripNativePillSpaces(innerRef.current?.getText() ?? liveTextRef.current),
       replaceText: (
         nextText: string,
         selection?: { start: number; end: number },
         options?: unknown,
       ) => {
-        liveTextRef.current = nextText;
-        if (!textSource) setLocalText(nextText);
-        if (nextText.length === 0) setScrollOffsetY(0);
+        const canonical = stripNativePillSpaces(nextText);
+        const nextPills =
+          canonical.length > 0 && pillLookupRef.current.size > 0
+            ? findPillRanges(canonical, pillLookupRef.current)
+            : [];
+        const formatted = formatNativePillSpaces(canonical, nextPills);
+        liveTextRef.current = canonical;
+        nativeTextRef.current = formatted;
+        if (selection) selectionRef.current = selection;
+        if (!textSource) setLocalText(canonical);
+        if (canonical.length === 0) setScrollOffsetY(0);
         (
           innerRef.current?.replaceText as
             | ((text: string, sel?: { start: number; end: number }, opts?: unknown) => void)
             | undefined
-        )?.(nextText, selection, options);
+        )?.(formatted, selection, options);
       },
       setSelection: (selection: { start: number; end: number }) => {
+        selectionRef.current = selection;
         innerRef.current?.setSelection(selection);
       },
       reset: () => {
         liveTextRef.current = "";
+        nativeTextRef.current = "";
+        skipEchoTextRef.current = null;
         if (!textSource) setLocalText("");
         setScrollOffsetY(0);
         lastInsertedPillEndRef.current = null;
@@ -368,12 +406,17 @@ export const AttachlyNativeComposerInput = forwardRef<
   );
 
   const handleChangeText = useCallback(
-    (nextText: string) => {
-      const prevText = liveTextRef.current;
-      // Ignore re-entrant native echo after programmatic atomic pill deletion.
-      if (nextText === prevText) {
+    (rawNextText: string) => {
+      if (skipEchoTextRef.current !== null && rawNextText === skipEchoTextRef.current) {
+        skipEchoTextRef.current = null;
+        nativeTextRef.current = rawNextText;
         return;
       }
+      skipEchoTextRef.current = null;
+      nativeTextRef.current = rawNextText;
+
+      const nextText = stripNativePillSpaces(rawNextText);
+      const prevText = liveTextRef.current;
 
       if (pillLookupRef.current.size > 0 && nextText.length === prevText.length - 1) {
         const prevPills = findPillRanges(prevText, pillLookupRef.current, {
@@ -386,11 +429,21 @@ export const AttachlyNativeComposerInput = forwardRef<
           justInsertedEnd: lastInsertedPillEndRef.current,
         });
         if (deleted) {
+          const remainingPills =
+            deleted.text.length > 0
+              ? findPillRanges(deleted.text, pillLookupRef.current, {
+                  activeMention: activeMentionRef.current,
+                })
+              : [];
+          const nextDisplay = formatNativePillSpaces(deleted.text, remainingPills);
           liveTextRef.current = deleted.text;
+          nativeTextRef.current = nextDisplay;
+          skipEchoTextRef.current = nextDisplay;
+          selectionRef.current = { start: deleted.cursor, end: deleted.cursor };
           lastInsertedPillEndRef.current = null;
           if (!textSource) setLocalText(deleted.text);
           if (deleted.text.length === 0) setScrollOffsetY(0);
-          innerRef.current?.replaceText(deleted.text, {
+          innerRef.current?.replaceText(nextDisplay, {
             start: deleted.cursor,
             end: deleted.cursor,
           });
@@ -531,6 +584,20 @@ export const AttachlyNativeComposerInput = forwardRef<
     [activeMention, liveText, pillLookup],
   );
   const hasPills = pillRanges.length > 0;
+  const displayText = useMemo(
+    () => formatNativePillSpaces(liveText, pillRanges),
+    [liveText, pillRanges],
+  );
+
+  // Keep native EditText boundary spaces widened around pills (e.g. synced Mac drafts or newly typed spaces)
+  // without ever firing during normal word typing away from pill edges.
+  useEffect(() => {
+    if (displayText === nativeTextRef.current) return;
+    if (stripNativePillSpaces(nativeTextRef.current) !== liveText) return;
+    nativeTextRef.current = displayText;
+    skipEchoTextRef.current = displayText;
+    innerRef.current?.replaceText(displayText, selectionRef.current);
+  }, [displayText, liveText]);
 
   useEffect(() => {
     if (!hasPills && measuredLines.length > 0) {
@@ -561,13 +628,14 @@ export const AttachlyNativeComposerInput = forwardRef<
   }, [androidIntrinsicHeight?.minHeight, inputHeight, measuredLines, paddingBottom, paddingTop]);
 
   const pillRows = useMemo(
-    () => (hasPills ? mapPillsToMeasuredLines(liveText, pillRanges, measuredLines) : []),
-    [hasPills, liveText, measuredLines, pillRanges],
+    () => (hasPills ? mapPillsToMeasuredLines(displayText, pillRanges, measuredLines) : []),
+    [displayText, hasPills, measuredLines, pillRanges],
   );
 
   // Render OrigType via origJsx so attachlyJsx never re-intercepts the wrapped input.
   const nativeInputElement = origJsx(OrigType, {
     ...rest,
+    initialValue: initialFormattedRef.current,
     ...(androidIntrinsicHeight !== undefined ? { androidIntrinsicHeight } : {}),
     ref: innerRef,
     style: adjustedInputStyle,
@@ -590,7 +658,7 @@ export const AttachlyNativeComposerInput = forwardRef<
           style={measureTextStyle}
           onTextLayout={handleMeasureTextLayout}
         >
-          {`${liveText}\u200B`}
+          {`${displayText}\u200B`}
         </Text>
       ) : null}
       {pillRows.length > 0 ? (
@@ -678,19 +746,33 @@ export function AttachlyNativeMessageText({
     origOnTextLayoutRef.current?.(event);
   }, []);
 
-  const { displayText, displayPillRanges } = useMemo(() => {
-    let text = "";
+  const { displayText, displayPillRanges, displaySegments } = useMemo(() => {
+    let raw = "";
     const ranges: Array<{ start: number; end: number }> = [];
     for (const seg of segments) {
       if (seg.kind === "text") {
-        text += seg.text;
+        raw += seg.text;
       } else {
-        const start = text.length;
-        text += seg.displayLabel;
-        ranges.push({ start, end: text.length });
+        const start = raw.length;
+        raw += seg.displayLabel;
+        ranges.push({ start, end: raw.length });
       }
     }
-    return { displayText: text, displayPillRanges: ranges };
+    const spaced = formatNativePillSpaces(raw, ranges);
+    let offset = 0;
+    const mappedSegments = segments.map((seg) => {
+      if (seg.kind === "text") {
+        const len = seg.text.length;
+        const text = spaced.slice(offset, offset + len);
+        offset += len;
+        return { kind: "text" as const, text, key: `msg-txt-${offset}` };
+      }
+      const len = seg.displayLabel.length;
+      const text = spaced.slice(offset, offset + len);
+      offset += len;
+      return { kind: "pill" as const, text, key: `msg-pill-${seg.start}` };
+    });
+    return { displayText: spaced, displayPillRanges: ranges, displaySegments: mappedSegments };
   }, [segments]);
 
   const { spacerTextStyle, pillBoxStyle, pillTintStyle, paddingTop, paddingLeft } = useMemo(() => {
@@ -722,16 +804,12 @@ export function AttachlyNativeMessageText({
 
   const tintedChildren = useMemo(
     () =>
-      segments.map((seg) =>
+      displaySegments.map((seg) =>
         seg.kind === "text"
           ? seg.text
-          : (origJsx(
-              Text,
-              { style: pillTintStyle, children: seg.displayLabel },
-              `msg-pill-${seg.start}`,
-            ) as ReactNode),
+          : (origJsx(Text, { style: pillTintStyle, children: seg.text }, seg.key) as ReactNode),
       ),
-    [origJsx, pillTintStyle, segments],
+    [displaySegments, origJsx, pillTintStyle],
   );
 
   const foregroundElement = origJsx(OrigType, {
