@@ -1,4 +1,4 @@
-import { PluginAttachmentSearchPayloadSchema, defineRpc } from "@getpaseo/plugin";
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const listingMediaItemSchema = z.object({
@@ -46,12 +46,4 @@ export const getAgentMessageAttachmentsRpc = defineRpc({
     records: z.array(recoveredMessageAttachmentsRecordSchema),
     folderPaths: z.array(z.string()),
   }),
-});
-
-export const searchQuotesRpc = defineRpc({
-  name: "attachly.search_quotes",
-  input: z.object({
-    query: z.string().optional(),
-  }),
-  output: PluginAttachmentSearchPayloadSchema,
 });

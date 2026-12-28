@@ -83,7 +83,10 @@ const INVISIBLE_NATIVE_TEXT_COLOR = "rgba(0, 0, 0, 0.005)";
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_SNAPSHOT = () => "";
 const CLIP_BLEED_X = 8;
-const CLIP_BLEED_Y = 3;
+const CLIP_BLEED_Y = 6;
+// Android FontMetrics reserves extra bottom font padding below the baseline, making boxes sized
+// to StaticLayout lineHeight sit ~2.5dp too low relative to cap-to-descender optical center.
+const ANDROID_PILL_VERTICAL_OFFSET = Platform.OS === "android" ? -2.5 : 0;
 
 const NATIVE_PILL_PALETTE = {
   dark: {
@@ -98,39 +101,52 @@ const NATIVE_PILL_PALETTE = {
   },
 } as const;
 
-// Explicit literal absolute layout (never StyleSheet.absoluteFillObject) so overlays never enter flow.
+// Explicit literal absolute layout inside the expanded wrapper bounds (zero negative coords
+// so Android's ViewGroup clipChildren never slices left/right/top rounded borders on edge pills).
 const PILL_CLIP_STYLE: ViewStyle = {
   position: "absolute",
-  top: -CLIP_BLEED_Y,
-  bottom: -CLIP_BLEED_Y,
-  left: -CLIP_BLEED_X,
-  right: -CLIP_BLEED_X,
+  top: 0,
+  bottom: 0,
+  left: 0,
+  right: 0,
   overflow: "hidden",
 };
 
 const MEASURE_TEXT_BASE_STYLE: TextStyle = {
   position: "absolute",
-  top: 0,
-  left: 0,
-  right: 0,
+  top: CLIP_BLEED_Y,
+  left: CLIP_BLEED_X,
+  right: CLIP_BLEED_X,
   opacity: 0,
 };
 
 const COMPACT_WRAPPER_STYLE: ViewStyle = {
   position: "relative",
-  width: "100%",
+  alignSelf: "stretch",
   flexShrink: 1,
+  marginHorizontal: -CLIP_BLEED_X,
+  paddingHorizontal: CLIP_BLEED_X,
+  marginVertical: -CLIP_BLEED_Y,
+  paddingVertical: CLIP_BLEED_Y,
 };
 
 const FULLSCREEN_WRAPPER_STYLE: ViewStyle = {
   position: "relative",
-  width: "100%",
+  alignSelf: "stretch",
   flex: 1,
   minHeight: 0,
+  marginHorizontal: -CLIP_BLEED_X,
+  paddingHorizontal: CLIP_BLEED_X,
+  marginVertical: -CLIP_BLEED_Y,
+  paddingVertical: CLIP_BLEED_Y,
 };
 
 const MESSAGE_WRAPPER_STYLE: ViewStyle = {
   position: "relative",
+  marginHorizontal: -CLIP_BLEED_X,
+  paddingHorizontal: CLIP_BLEED_X,
+  marginVertical: -CLIP_BLEED_Y,
+  paddingVertical: CLIP_BLEED_Y,
 };
 
 export function resolveNativeThemeMode(
@@ -492,7 +508,10 @@ export const AttachlyNativeComposerInput = forwardRef<
 
   const handleWrapperLayout = useCallback(
     (event: LayoutChangeEvent) => {
-      updateInputHeight(event?.nativeEvent?.layout?.height);
+      const h = event?.nativeEvent?.layout?.height;
+      if (typeof h === "number" && Number.isFinite(h) && h > CLIP_BLEED_Y * 2) {
+        updateInputHeight(h - CLIP_BLEED_Y * 2);
+      }
     },
     [updateInputHeight],
   );
@@ -673,8 +692,15 @@ export const AttachlyNativeComposerInput = forwardRef<
               key={`row-${row.lineIndex}`}
               style={{
                 position: "absolute",
-                left: CLIP_BLEED_X + paddingLeft + row.lineX,
-                top: CLIP_BLEED_Y + paddingTop + extendedTopOffset + row.lineY - scrollOffsetY,
+                left: paddingLeft + row.lineX,
+                paddingLeft: CLIP_BLEED_X,
+                top:
+                  CLIP_BLEED_Y +
+                  paddingTop +
+                  extendedTopOffset +
+                  row.lineY +
+                  ANDROID_PILL_VERTICAL_OFFSET -
+                  scrollOffsetY,
                 height: row.lineHeight,
                 width: 4000,
                 flexDirection: "row",
@@ -832,8 +858,9 @@ export function AttachlyNativeMessageText({
               key={`row-${row.lineIndex}`}
               style={{
                 position: "absolute",
-                left: CLIP_BLEED_X + paddingLeft + row.lineX,
-                top: CLIP_BLEED_Y + paddingTop + row.lineY,
+                left: paddingLeft + row.lineX,
+                paddingLeft: CLIP_BLEED_X,
+                top: CLIP_BLEED_Y + paddingTop + row.lineY + ANDROID_PILL_VERTICAL_OFFSET,
                 height: row.lineHeight,
                 width: 4000,
                 flexDirection: "row",
