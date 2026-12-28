@@ -4,13 +4,18 @@ import {
   getAgentMessageAttachments,
   getPreSwitchAttachmentContextForOpen,
 } from "./server/message-attachments";
-import { getAgentMessageAttachmentsRpc, getListingAssetsRpc } from "./shared/contracts";
+import {
+  getAgentMessageAttachmentsRpc,
+  getListingAssetsRpc,
+  searchQuotesRpc,
+} from "./shared/contracts";
 import { attachlySettings } from "./shared/settings";
 
 export default function contribute(server: PluginServerContext) {
   server.registerSettings(attachlySettings);
   server.handle(getListingAssetsRpc, getListingAssets);
   server.handle(getAgentMessageAttachmentsRpc, getAgentMessageAttachments);
+  server.handle(searchQuotesRpc, async () => ({ items: [] }));
 
   const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background || request.purpose !== "interactive") return;

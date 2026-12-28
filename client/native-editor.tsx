@@ -29,6 +29,7 @@ import {
   detectThemeModeFromForeground,
   findPillRanges,
   mapPillsToMeasuredLines,
+  stripQuotesFromKnownPills,
   type MeasuredTextLine,
   type MentionRange,
   type PillDescriptor,
@@ -49,6 +50,7 @@ export interface NativeComposerInputProps {
   initialValue?: string;
   multiline?: boolean;
   allowFontScaling?: boolean;
+  maxFontSizeMultiplier?: number | null;
   placeholderTextColor?: string;
   androidIntrinsicHeight?: { minHeight?: number; maxHeight?: number } | null;
   style?: StyleProp<TextStyle>;
@@ -245,8 +247,16 @@ export const AttachlyNativeComposerInput = forwardRef<
   const multiline = rest.multiline !== false;
   const allowFontScaling =
     typeof rest.allowFontScaling === "boolean" ? rest.allowFontScaling : undefined;
+  const maxFontSizeMultiplier =
+    typeof rest.maxFontSizeMultiplier === "number" || rest.maxFontSizeMultiplier === null
+      ? rest.maxFontSizeMultiplier
+      : undefined;
 
   const innerRef = useRef<EditingTextInputHandleLike | null>(null);
+  const selectionRef = useRef<{ start: number; end: number }>({
+    start: initialValue.length,
+    end: initialValue.length,
+  });
   const [localText, setLocalText] = useState<string>(initialValue);
   const [scrollOffsetY, setScrollOffsetY] = useState<number>(0);
   const [inputHeight, setInputHeight] = useState<number>(0);
@@ -286,6 +296,40 @@ export const AttachlyNativeComposerInput = forwardRef<
       setScrollOffsetY(0);
     }
   }, [liveText.length, scrollOffsetY]);
+
+  // Strip surrounding quotes from known `@"..."` attachment tokens (e.g. drafts synced from Mac)
+  // so mobile pills render cleanly as `@file name.png` without visible quotes.
+  useEffect(() => {
+    if (pillLookup.size === 0 || !liveText.includes('@"')) return;
+    const normalized = stripQuotesFromKnownPills({
+      text: liveText,
+      lookup: pillLookup,
+      activeMention,
+      selection: selectionRef.current,
+    });
+    if (!normalized.changed) return;
+    liveTextRef.current = normalized.text;
+    selectionRef.current = normalized.selection;
+    if (!textSource) setLocalText(normalized.text);
+    innerRef.current?.replaceText(normalized.text, normalized.selection);
+    onChangeTextRef.current?.(normalized.text);
+  }, [activeMention, liveText, pillLookup, textSource]);
+
+  const handleSelectionChange = useCallback(
+    (event: {
+      nativeEvent: {
+        selection: { start: number; end: number };
+        text?: string;
+      };
+    }) => {
+      const sel = event?.nativeEvent?.selection;
+      if (sel && typeof sel.start === "number" && typeof sel.end === "number") {
+        selectionRef.current = { start: sel.start, end: sel.end };
+      }
+      onSelectionChangeRef.current?.(event);
+    },
+    [],
+  );
 
   useImperativeHandle(
     ref,
@@ -528,7 +572,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     ref: innerRef,
     style: adjustedInputStyle,
     onChangeText: handleChangeText,
-    onSelectionChange,
+    onSelectionChange: handleSelectionChange,
     onScroll: handleScroll,
     onLayout: handleInputLayout,
   }) as ReactNode;
@@ -536,13 +580,13 @@ export const AttachlyNativeComposerInput = forwardRef<
   return (
     <View style={wrapperStyle} onLayout={handleWrapperLayout}>
       {hasPills ? (
+        // Match Paseo's own lineMeasurement Text & Fabric ReactEditText default breakStrategy (highQuality)
+        // so wrapped line boundaries match PasteInputEditText 1:1.
         <Text
           accessible={false}
           pointerEvents="none"
           allowFontScaling={allowFontScaling}
-          textBreakStrategy="simple"
-          android_hyphenationFrequency="none"
-          lineBreakStrategyIOS="none"
+          maxFontSizeMultiplier={maxFontSizeMultiplier}
           style={measureTextStyle}
           onTextLayout={handleMeasureTextLayout}
         >
@@ -564,6 +608,7 @@ export const AttachlyNativeComposerInput = forwardRef<
                 left: CLIP_BLEED_X + paddingLeft + row.lineX,
                 top: CLIP_BLEED_Y + paddingTop + extendedTopOffset + row.lineY - scrollOffsetY,
                 height: row.lineHeight,
+                width: 4000,
                 flexDirection: "row",
                 alignItems: "center",
               }}
@@ -574,6 +619,7 @@ export const AttachlyNativeComposerInput = forwardRef<
                     key={seg.key}
                     accessible={false}
                     allowFontScaling={allowFontScaling}
+                    maxFontSizeMultiplier={maxFontSizeMultiplier}
                     style={spacerTextStyle}
                   >
                     {seg.text}
@@ -583,6 +629,7 @@ export const AttachlyNativeComposerInput = forwardRef<
                     <Text
                       accessible={false}
                       allowFontScaling={allowFontScaling}
+                      maxFontSizeMultiplier={maxFontSizeMultiplier}
                       style={spacerTextStyle}
                     >
                       {seg.text}
@@ -710,6 +757,7 @@ export function AttachlyNativeMessageText({
                 left: CLIP_BLEED_X + paddingLeft + row.lineX,
                 top: CLIP_BLEED_Y + paddingTop + row.lineY,
                 height: row.lineHeight,
+                width: 4000,
                 flexDirection: "row",
                 alignItems: "center",
               }}

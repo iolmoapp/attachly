@@ -15,9 +15,9 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { Platform, Pressable, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import {
   extractComposerAttachments,
   extractComposerFromFiber,
@@ -43,6 +43,7 @@ import {
   parseWorkspaceFileWireAttachment,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
+  stripQuotesFromAtToken,
   type AttachmentAutocompleteOption,
   type AttachmentMentionItem,
   type MentionRange,
@@ -340,6 +341,7 @@ interface UserMessageContextValue {
 
 interface AssistantMessageContextValue {
   serverId?: string;
+  agentId?: string;
 }
 
 interface NativeContextMenuItem {
@@ -366,7 +368,11 @@ const AttachlyInsideNativeComposerInputCtx = createContext<boolean>(false);
 const AttachlyInsideComposerObserverCtx = createContext<boolean>(false);
 const AttachlyAnchorAttachmentsCtx = createContext<AnchorAttachmentsContextValue | null>(null);
 const AttachlyUserMessageCtx = createContext<UserMessageContextValue | null>(null);
+const AttachlyInsideTrailingRowCtx = createContext<boolean>(false);
 const AttachlyAssistantMessageCtx = createContext<AssistantMessageContextValue | null>(null);
+const AttachlyPluginTimelineCtx = createContext<{ serverId?: string; agentId?: string } | null>(null);
+const AttachlyInsidePressableCtx = createContext<boolean>(false);
+const AttachlyInsidePluginTextCtx = createContext<boolean>(false);
 const AttachlyInsideNativeMarkdownCtx = createContext<boolean>(false);
 const AttachlyExplorerCtx = createContext<ExplorerContextValue | null>(null);
 const AttachlyFolderRowCtx = createContext<FolderRowContextValue | null>(null);
@@ -622,8 +628,7 @@ function isNativeInteractiveComposerProps(props: Record<string, unknown>): boole
   if (Platform.OS === "web") return false;
   const textSource = asRecord(props.textSource);
   return Boolean(
-    "isPaneFocused" in props &&
-      typeof props.agentId === "string" &&
+    typeof props.agentId === "string" &&
       typeof props.serverId === "string" &&
       Array.isArray(props.attachments) &&
       typeof props.onChangeAttachments === "function" &&
@@ -654,6 +659,39 @@ function isNativeEnrichedMarkdownProps(props: Record<string, unknown>): boolean 
 
 function isNativeUserMessageTrailingRowProps(props: Record<string, unknown>): boolean {
   return Platform.OS !== "web" && props.testID === "user-message-trailing-row" && "children" in props;
+}
+
+function isNativePluginTimelineItemProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS === "web") return false;
+  const item = asRecord(props.item);
+  return Boolean(
+    typeof props.agentId === "string" &&
+      typeof props.serverId === "string" &&
+      item &&
+      typeof item.pluginId === "string" &&
+      typeof item.itemKind === "string",
+  );
+}
+
+function isNativeCleanlyMarkdownTextProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS === "web") return false;
+  const theme = asRecord(props.theme);
+  // Require `compact` so only block-level MarkdownText (Callout/Text/Draft) upgrades, never InlineMarkdown inside <Text>.
+  return Boolean(
+    typeof props.text === "string" &&
+      "compact" in props &&
+      theme &&
+      asRecord(theme.colors) !== null &&
+      !("markdown" in props) &&
+      !("children" in props) &&
+      !("item" in props),
+  );
+}
+
+function isNativePluginTextCandidate(props: Record<string, unknown>): boolean {
+  if ("dataSet" in props || "selectable" in props) return false;
+  const style = asRecord(props.style);
+  return Boolean(style && typeof style.color === "string" && typeof style.fontSize === "number");
 }
 
 function extractServerIdFromChildren(children: unknown): string | undefined {
@@ -1193,7 +1231,9 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         const replaced = applyAttachmentTagReplacement({
           text: live.text,
           mention: liveMention,
-          insertToken: picked.insertToken,
+          // Omit surrounding quotes on native mobile so pills match Mac's quote-free display.
+          insertToken:
+            Platform.OS === "web" ? picked.insertToken : stripQuotesFromAtToken(picked.insertToken),
         });
         lastInsertedPillEndRef.current = replaced.cursor;
         if (typeof inputRef?.current?.replaceText === "function") {
@@ -1638,6 +1678,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const alreadyInside = useContext(AttachlyInsideNativeMarkdownCtx);
     const existingItems = rest.contextMenuItems as readonly NativeContextMenuItem[] | undefined;
     const serverId = assistantCtx?.serverId;
+    const agentId = assistantCtx?.agentId;
 
     const mergedContextMenuItems = useMemo<readonly NativeContextMenuItem[] | undefined>(() => {
       if (!assistantCtx || alreadyInside) return existingItems;
@@ -1655,13 +1696,14 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
               addQuoteToLiveComposer({
                 text,
                 source: "assistant",
+                agentId,
                 serverId,
               });
             }
           },
         },
       ];
-    }, [alreadyInside, assistantCtx, existingItems, serverId]);
+    }, [agentId, alreadyInside, assistantCtx, existingItems, serverId]);
 
     if (!assistantCtx || alreadyInside) {
       return renderOrig(OrigType, rest);
@@ -1679,7 +1721,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
   function AttachlyUserMessageTrailingRowBridge(rawProps: Record<string, unknown>) {
     const { __attachlyOrigType: OrigType, ...rest } = rawProps;
     const msgCtx = useContext(AttachlyUserMessageCtx);
-    if (!msgCtx || msgCtx.messageText.trim().length === 0) {
+    const alreadyInside = useContext(AttachlyInsideTrailingRowCtx);
+    if (alreadyInside || !msgCtx || msgCtx.messageText.trim().length === 0) {
       return renderOrig(OrigType, rest);
     }
     const quoteBtn = origJsx(
@@ -1694,7 +1737,104 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const nextChildren = Array.isArray(rest.children)
       ? [...rest.children, quoteBtn]
       : [rest.children, quoteBtn];
-    return renderOrig(OrigType, { ...rest, children: nextChildren });
+    return origJsx(AttachlyInsideTrailingRowCtx.Provider, {
+      value: true,
+      children: renderOrig(OrigType, { ...rest, children: nextChildren }),
+    });
+  }
+
+  function AttachlyPluginTimelineBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      agentId: string;
+      serverId: string;
+      [key: string]: unknown;
+    };
+    const alreadyInside = useContext(AttachlyPluginTimelineCtx);
+    const serverId = rest.serverId;
+    const agentId = rest.agentId;
+    const timelineCtx = useMemo(() => ({ serverId, agentId }), [agentId, serverId]);
+    const assistantCtx = useMemo<AssistantMessageContextValue>(
+      () => ({ serverId, agentId }),
+      [agentId, serverId],
+    );
+    if (alreadyInside) {
+      return renderOrig(OrigType, rest);
+    }
+    return origJsx(AttachlyPluginTimelineCtx.Provider, {
+      value: timelineCtx,
+      children: origJsx(AttachlyAssistantMessageCtx.Provider, {
+        value: assistantCtx,
+        children: renderOrig(OrigType, rest),
+      }),
+    });
+  }
+
+  function AttachlyNativeCleanlyMarkdownBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      text: string;
+      color?: string;
+      theme?: { colors?: { foreground?: string } };
+      [key: string]: unknown;
+    };
+    const timelineCtx = useContext(AttachlyPluginTimelineCtx);
+    const insidePressable = useContext(AttachlyInsidePressableCtx);
+    const insideText = useContext(AttachlyInsidePluginTextCtx);
+    const insideMarkdown = useContext(AttachlyInsideNativeMarkdownCtx);
+    const hasCustomToneColor =
+      typeof rest.color === "string" &&
+      rest.color.length > 0 &&
+      rest.color !== rest.theme?.colors?.foreground;
+
+    // Upgrade Cleanly's neutral block MarkdownText (Callout, Text, Draft) on native mobile to Paseo's
+    // native <Markdown> (EnrichedMarkdownText) so selecting text includes "Add to chat" in the OS menu.
+    if (
+      !timelineCtx ||
+      insidePressable ||
+      insideText ||
+      insideMarkdown ||
+      hasCustomToneColor ||
+      !rest.text.trim()
+    ) {
+      return renderOrig(OrigType, rest);
+    }
+    return origJsx(Markdown, { children: rest.text });
+  }
+
+  function AttachlyNativePluginPressableBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const timelineCtx = useContext(AttachlyPluginTimelineCtx);
+    const alreadyInside = useContext(AttachlyInsidePressableCtx);
+    if (!timelineCtx || alreadyInside) {
+      return renderOrig(OrigType, rest);
+    }
+    return origJsx(AttachlyInsidePressableCtx.Provider, {
+      value: true,
+      children: renderOrig(OrigType, rest),
+    });
+  }
+
+  function AttachlyNativePluginTextBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const timelineCtx = useContext(AttachlyPluginTimelineCtx);
+    const insidePressable = useContext(AttachlyInsidePressableCtx);
+    const insideText = useContext(AttachlyInsidePluginTextCtx);
+    const insideMarkdown = useContext(AttachlyInsideNativeMarkdownCtx);
+    if (
+      !timelineCtx ||
+      insidePressable ||
+      insideText ||
+      insideMarkdown ||
+      rest.selectable === true ||
+      rest.selectable === false
+    ) {
+      return renderOrig(OrigType, rest);
+    }
+    return origJsx(AttachlyInsidePluginTextCtx.Provider, {
+      value: true,
+      children: renderOrig(OrigType, { ...rest, selectable: true }),
+    });
   }
 
   function AttachlyPopoverBridge(rawProps: Record<string, unknown>) {
@@ -2365,6 +2505,10 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyUserMessageBridge,
     AttachlyUserMessageTextBridge,
     AttachlyUserMessageTrailingRowBridge,
+    AttachlyPluginTimelineBridge,
+    AttachlyNativeCleanlyMarkdownBridge,
+    AttachlyNativePluginPressableBridge,
+    AttachlyNativePluginTextBridge,
     NativeQuoteMessageButton,
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
@@ -2393,6 +2537,10 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyUserMessageBridge,
     AttachlyUserMessageTextBridge,
     AttachlyUserMessageTrailingRowBridge,
+    AttachlyPluginTimelineBridge,
+    AttachlyNativeCleanlyMarkdownBridge,
+    AttachlyNativePluginPressableBridge,
+    AttachlyNativePluginTextBridge,
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
@@ -2509,6 +2657,38 @@ export function installAttachlyController(): () => void {
           if (isNativeUserMessageTrailingRowProps(props)) {
             return origJsx(
               wrappers.AttachlyUserMessageTrailingRowBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isNativePluginTimelineItemProps(props)) {
+            return origJsx(
+              wrappers.AttachlyPluginTimelineBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isNativeCleanlyMarkdownTextProps(props)) {
+            return origJsx(
+              wrappers.AttachlyNativeCleanlyMarkdownBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (Platform.OS !== "web" && type === Pressable) {
+            return origJsx(
+              wrappers.AttachlyNativePluginPressableBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (Platform.OS !== "web" && type === Text && isNativePluginTextCandidate(props)) {
+            return origJsx(
+              wrappers.AttachlyNativePluginTextBridge,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );

@@ -203,6 +203,19 @@ const ATTACHLY_CSS = `
   opacity: 0 !important;
   pointer-events: none !important;
 }
+
+/* Make non-interactive plugin card text (e.g. Cleanly List, Table, Callout, Sources) selectable in chat */
+[data-testid="agent-chat-scroll"] [dir="auto"],
+[data-testid="agent-chat-scroll"] svg text {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
+[data-testid="agent-chat-scroll"] :is(button, [role="button"], [role="menuitem"], [role="tab"], [data-testid="user-message-trailing-row"], [data-testid="composer-attachment-tray"]),
+[data-testid="agent-chat-scroll"] :is(button, [role="button"], [role="menuitem"], [role="tab"], [data-testid="user-message-trailing-row"], [data-testid="composer-attachment-tray"]) [dir="auto"] {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
 `;
 
 function parseColorRgb(color: string): [number, number, number] | null {

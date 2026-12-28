@@ -93,6 +93,13 @@ function classifyMessageEndpoint(
         return { source: "user", container: userMsg };
       }
     }
+    return null;
+  }
+  // Support plugin timeline renderers (e.g. Cleanly cards, Callout, List, Tables, Diagrams)
+  // and tool outputs rendered inside the chat scroll outside `[data-testid="assistant-message"]`.
+  const chatScroll = el.closest('[data-testid="agent-chat-scroll"]') as HTMLElement | null;
+  if (chatScroll && !el.closest("button, [role='button'], [role='tab'], [role='menuitem']")) {
+    return { source: "assistant", container: chatScroll };
   }
   return null;
 }
@@ -308,9 +315,14 @@ function readActiveQuoteSelection(): ActiveQuoteSelection | null {
         hasUser = true;
       }
     }
-    if (!firstContainer) return null;
-    source = hasAssistant && hasUser ? "message" : hasAssistant ? "assistant" : "user";
-    container = firstContainer;
+    if (!firstContainer) {
+      // Allow selection wholly inside a plugin timeline card (e.g. Cleanly) inside agent-chat-scroll.
+      source = "assistant";
+      container = chatScroll;
+    } else {
+      source = hasAssistant && hasUser ? "message" : hasAssistant ? "assistant" : "user";
+      container = firstContainer;
+    }
   }
 
   if (!source || !container) return null;

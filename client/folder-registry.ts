@@ -1,13 +1,21 @@
+import type { PluginComposer, PluginComposerSelector } from "@getpaseo/plugin/client";
 import type { OnChangeAttachmentsFn } from "../shared/composer-fiber";
 import {
   appendMessageQuoteAttachment,
   buildMessageQuoteAttachment,
+  buildMessageQuoteTitle,
+  formatQuoteSubtitle,
   nextMessageQuoteNumber,
   parseMessageQuoteText,
   type MessageQuoteSource,
   type WireTextAttachment,
 } from "../shared/mentions";
 import type { QuoteButtonPosition } from "../shared/settings";
+
+export const ATTACHLY_QUOTE_SOURCE_ID = "quote";
+export type PluginComposersResolver = (
+  selector: PluginComposerSelector,
+) => readonly PluginComposer[];
 
 const REGISTRY_KEY = Symbol.for("attachly.folderRegistry.v2");
 const FOLDER_STORAGE_KEY = "attachly.attachedFolders.v1";
@@ -77,6 +85,7 @@ interface AttachlyRegistryState {
   dragTabToAttach?: boolean;
   lastTabAttachAt?: number;
   liveComposers?: Map<string, LiveComposerEntry>;
+  pluginComposersResolver?: PluginComposersResolver | null;
 }
 
 function getPreferredStorage(): WebStorageLike | null {
@@ -441,6 +450,75 @@ function pickLiveComposerTarget(input: {
   return pickNewest(all);
 }
 
+export function setPluginComposersResolver(resolver: PluginComposersResolver | null): void {
+  getState().pluginComposersResolver = resolver;
+}
+
+function addQuoteViaPluginComposer(input: {
+  cleaned: string;
+  source: MessageQuoteSource;
+  agentId?: string;
+}): boolean {
+  const resolver = getState().pluginComposersResolver;
+  if (!resolver) return false;
+  let composers: readonly PluginComposer[] = [];
+  try {
+    if (input.agentId) {
+      composers = resolver({ agentId: input.agentId });
+    }
+    if (composers.length === 0) {
+      composers = resolver({ focused: true });
+    }
+  } catch {
+    return false;
+  }
+  const composer = composers[0];
+  if (!composer) return false;
+
+  const existing = Array.isArray(composer.attachments) ? composer.attachments : [];
+  for (const entry of existing) {
+    const rawText = entry?.item?.text;
+    if (typeof rawText !== "string") continue;
+    const prevParsed = parseMessageQuoteText(rawText);
+    if (prevParsed && prevParsed.source === input.source && prevParsed.body === input.cleaned) {
+      return true;
+    }
+  }
+
+  const quoteNumber = nextMessageQuoteNumber(existing);
+  const built = buildMessageQuoteAttachment({
+    text: input.cleaned,
+    source: input.source,
+    quoteNumber,
+  });
+  if (!built) return false;
+
+  const preview = buildMessageQuoteTitle(input.cleaned);
+  const idHash = `${quoteNumber}-${input.cleaned.length}-${input.cleaned.charCodeAt(0) || 0}`;
+  try {
+    composer.addAttachment({
+      sourceId: ATTACHLY_QUOTE_SOURCE_ID,
+      item: {
+        id: `attachly-quote-${idHash}`,
+        identifier: `Quote #${quoteNumber} ·`,
+        title: preview,
+        subtitle: formatQuoteSubtitle(input.source),
+        url: "https://paseo.sh/attachly/quote",
+        text: built.attachment.text,
+        resourceType: "quote",
+      },
+    });
+    registerQuotedMessage({
+      title: built.attachment.title,
+      source: input.source,
+      preview: input.cleaned,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function addQuoteToLiveComposer(input: {
   text: string;
   source: MessageQuoteSource;
@@ -450,27 +528,33 @@ export function addQuoteToLiveComposer(input: {
   const cleaned = input.text.trim();
   if (!cleaned) return false;
   const target = pickLiveComposerTarget({ agentId: input.agentId, serverId: input.serverId });
-  if (!target) return false;
-
-  target.onChangeAttachments((prev) => {
-    const list = Array.isArray(prev) ? prev : [];
-    const attachment = buildMessageQuoteAttachment({
-      text: cleaned,
-      source: input.source,
-      quoteNumber: nextMessageQuoteNumber(list),
-    });
-    if (!attachment) return list;
-    const next = appendMessageQuoteAttachment(list, attachment);
-    if (next !== list) {
-      registerQuotedMessage({
-        title: attachment.attachment.title,
+  if (target) {
+    target.onChangeAttachments((prev) => {
+      const list = Array.isArray(prev) ? prev : [];
+      const attachment = buildMessageQuoteAttachment({
+        text: cleaned,
         source: input.source,
-        preview: cleaned,
+        quoteNumber: nextMessageQuoteNumber(list),
       });
-    }
-    return next;
+      if (!attachment) return list;
+      const next = appendMessageQuoteAttachment(list, attachment);
+      if (next !== list) {
+        registerQuotedMessage({
+          title: attachment.attachment.title,
+          source: input.source,
+          preview: cleaned,
+        });
+      }
+      return next;
+    });
+    return true;
+  }
+  // Cold-start fallback when Composer mounted before Attachly loaded: attach via official client.composers().
+  return addQuoteViaPluginComposer({
+    cleaned,
+    source: input.source,
+    agentId: input.agentId,
   });
-  return true;
 }
 
 function getAgentAttachmentsCache(): Map<string, AgentAttachmentsCacheEntry> {

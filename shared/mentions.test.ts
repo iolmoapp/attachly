@@ -38,6 +38,7 @@ import {
   parseWorkspaceTabTestId,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
+  stripQuotesFromKnownPills,
 } from "./mentions.ts";
 import { attachlySettings } from "./settings.ts";
 
@@ -995,4 +996,131 @@ test("attachlySettings schema defaults quoteButtonPosition below and dragTabToAt
       dragTabToAttach: true,
     },
   );
+});
+
+test("quote-free mobile pills match in composer/sent lookup, strip synced quotes cleanly, and trim wrap trailing spaces", () => {
+  const attachments = [
+    {
+      kind: "image",
+      metadata: {
+        id: "img-1",
+        mimeType: "image/png",
+        fileName: "Screenshot 2026-12-28 alle 20.09.36.png",
+      },
+    },
+    {
+      kind: "image",
+      metadata: {
+        id: "img-2",
+        mimeType: "image/png",
+        fileName: "Screenshot 2026-12-28 alle 20.11.51.png",
+      },
+    },
+  ];
+  const items = buildAttachmentMentionItems(attachments, new Set());
+  const lookup = buildComposerPillLookup(items);
+
+  // Unquoted token matches cleanly in composer lookup and sent-message lookup.
+  const unquoted =
+    "Check @Screenshot 2026-12-28 alle 20.09.36.png and @Screenshot 2026-12-28 alle 20.11.51.png now";
+  const found = findPillRanges(unquoted, lookup);
+  assert.equal(found.length, 2);
+  assert.equal(found[0]?.displayLabel, "@Screenshot 2026-12-28 alle 20.09.36.png");
+  assert.equal(found[1]?.displayLabel, "@Screenshot 2026-12-28 alle 20.11.51.png");
+
+  // Deleting an attachment removes its unquoted mobile pill too.
+  const nextAttachments = [attachments[1]!];
+  const nextItems = buildAttachmentMentionItems(nextAttachments, new Set());
+  const diff = diffAttachmentMentions({
+    prevAttachments: attachments,
+    prevItems: items,
+    nextAttachments,
+    nextItems,
+  });
+  const afterDel = applyAttachmentRemovalToText({
+    text: unquoted,
+    prevItems: items,
+    removedTokens: diff.removedTokens,
+    renamedTokens: diff.renamedTokens,
+  });
+  assert.equal(afterDel.changed, true);
+  assert.equal(afterDel.text, "Check and @Screenshot 2026-12-28 alle 20.11.51.png now");
+
+  // Synced quoted text from Mac strips quotes cleanly and inserts a boundary space when glued to text.
+  const synced =
+    'See @"Screenshot 2026-12-28 alle 20.09.36.png" and @"Screenshot 2026-12-28 alle 20.11.51.png"the text';
+  const stripped = stripQuotesFromKnownPills({
+    text: synced,
+    lookup,
+    selection: { start: synced.length, end: synced.length },
+  });
+  assert.equal(stripped.changed, true);
+  assert.equal(
+    stripped.text,
+    "See @Screenshot 2026-12-28 alle 20.09.36.png and @Screenshot 2026-12-28 alle 20.11.51.png the text",
+  );
+  assert.equal(stripped.selection.start, stripped.text.length);
+
+  // Wrapped multi-line pill trims trailing wrap space on line 1 so the box hugs the last visible word.
+  const wrapText = "Text here @Screenshot 2026-12-28 alle 20.09.36.png after";
+  const wrapPills = findPillRanges(wrapText, lookup);
+  const rows = mapPillsToMeasuredLines(wrapText, wrapPills, [
+    { text: "Text here ", x: 0, y: 0, width: 80, height: 20 },
+    { text: "@Screenshot 2026-12-28 alle ", x: 0, y: 20, width: 220, height: 20 },
+    { text: "20.09.36.png after", x: 0, y: 40, width: 150, height: 20 },
+  ]);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(
+    rows[0]?.segments.map((s) => [s.kind, s.text]),
+    [["pill", "@Screenshot 2026-12-28 alle"]],
+  );
+  assert.deepEqual(
+    rows[1]?.segments.map((s) => [s.kind, s.text]),
+    [["pill", "20.09.36.png"]],
+  );
+});
+
+test("cold-start plugin_resource quote attachments number contiguously, deduplicate, and tag as @quote-N", () => {
+  const quote1Text = "Quoted from assistant message (@quote-1):\nEnable drag tabs into chat";
+  const pluginQuote1 = {
+    kind: "plugin_resource",
+    sourceId: "quote",
+    item: {
+      id: "attachly-quote-1",
+      identifier: "Quote #1 ·",
+      title: "Enable drag tabs into chat",
+      subtitle: "Assistant quote",
+      url: "https://paseo.sh/attachly/quote",
+      text: quote1Text,
+      resourceType: "quote",
+    },
+  };
+
+  // Next quote numbers contiguously (#2) after a cold-start plugin_resource quote.
+  assert.equal(nextMessageQuoteNumber([pluginQuote1]), 2);
+  // Also works with PluginComposerAttachment shape ({ sourceId, item }) returned by client.composers().
+  assert.equal(
+    nextMessageQuoteNumber([{ sourceId: "quote", item: pluginQuote1.item }]),
+    2,
+  );
+
+  // Deduplicates identical quote added later as an agent_attachment.
+  const dupAgentQuote = buildMessageQuoteAttachment({
+    text: "Enable drag tabs into chat",
+    source: "assistant",
+    quoteNumber: 2,
+  })!;
+  const afterDup = appendMessageQuoteAttachment([pluginQuote1], dupAgentQuote);
+  assert.equal(afterDup.length, 1);
+
+  // Builds concise @quote-1 mention item and pill lookup entry.
+  const items = buildAttachmentMentionItems([pluginQuote1], new Set());
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.insertToken, "@quote-1");
+  assert.equal(items[0]?.tag, "Quote");
+  assert.equal(items[0]?.tone, "quote");
+  const lookup = buildComposerPillLookup(items);
+  const pills = findPillRanges("Fix @quote-1 please", lookup);
+  assert.equal(pills.length, 1);
+  assert.equal(pills[0]?.displayLabel, "@quote-1");
 });

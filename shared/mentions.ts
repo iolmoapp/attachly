@@ -269,9 +269,22 @@ export function nextMessageQuoteNumber(current: readonly unknown[]): number {
   for (const candidate of current) {
     const rec = asRecord(candidate);
     if (!rec) continue;
-    const wire = rec.kind === "agent_attachment" ? asRecord(rec.attachment) : rec;
-    if (!wire || wire.type !== "text" || typeof wire.text !== "string") continue;
-    const parsed = parseMessageQuoteText(wire.text);
+    let rawText: string | null = null;
+    if (rec.kind === "agent_attachment") {
+      const wire = asRecord(rec.attachment);
+      if (wire?.type === "text" && typeof wire.text === "string") rawText = wire.text;
+    } else if (rec.kind === "plugin_resource") {
+      const item = asRecord(rec.item);
+      if (typeof item?.text === "string") rawText = item.text;
+    } else if (rec.type === "text" && typeof rec.text === "string") {
+      rawText = rec.text;
+    } else {
+      // Also support PluginComposerAttachment ({ sourceId, item: { text } }) from client.composers().
+      const item = asRecord(rec.item);
+      if (typeof item?.text === "string") rawText = item.text;
+    }
+    if (!rawText) continue;
+    const parsed = parseMessageQuoteText(rawText);
     if (!parsed) continue;
     quoteCount += 1;
     if (parsed.quoteRef) {
@@ -322,12 +335,19 @@ export function appendMessageQuoteAttachment<T>(
   const nextParsed = parseMessageQuoteText(next.attachment.text);
   const duplicate = current.some((candidate) => {
     const rec = asRecord(candidate);
-    if (!rec || rec.kind !== "agent_attachment") return false;
-    const wire = asRecord(rec.attachment);
-    if (wire?.type !== "text" || typeof wire.text !== "string") return false;
-    if (wire.text === next.attachment.text) return true;
+    if (!rec) return false;
+    let rawText: string | null = null;
+    if (rec.kind === "agent_attachment") {
+      const wire = asRecord(rec.attachment);
+      if (wire?.type === "text" && typeof wire.text === "string") rawText = wire.text;
+    } else if (rec.kind === "plugin_resource") {
+      const item = asRecord(rec.item);
+      if (typeof item?.text === "string") rawText = item.text;
+    }
+    if (!rawText) return false;
+    if (rawText === next.attachment.text) return true;
     if (!nextParsed) return false;
-    const prevParsed = parseMessageQuoteText(wire.text);
+    const prevParsed = parseMessageQuoteText(rawText);
     return Boolean(prevParsed && prevParsed.source === nextParsed.source && prevParsed.body === nextParsed.body);
   });
   if (duplicate) return current as T[];
@@ -1012,6 +1032,40 @@ function describeAttachment(
 
   if (kind === "plugin_resource") {
     const item = asRecord(rec.item);
+    const itemText = stringOrEmpty(item?.text);
+    const quote = itemText ? parseMessageQuoteText(itemText) : null;
+    if (quote) {
+      counters.quotes += 1;
+      const quoteRef = quote.quoteRef ?? `quote-${counters.quotes}`;
+      const numMatch = /^quote-(\d+)$/.exec(quoteRef);
+      const quoteNum = numMatch ? numMatch[1]! : String(counters.quotes);
+      const preview = buildMessageQuoteTitle(quote.body);
+      const label = `Quote #${quoteNum} · ${preview}`;
+      const subtitle = formatQuoteSubtitle(quote.source);
+      const tooltipPreview = quote.body.replace(/\s+/g, " ").trim().slice(0, 180);
+      return {
+        id: `quote:${quoteRef}:${num}`,
+        index: num,
+        label,
+        detail: `#${num} · ${subtitle}`,
+        fixedInsertToken: `@${quoteRef}`,
+        pillTooltip: `${subtitle}: ${tooltipPreview}`,
+        tag: "Quote",
+        icon: "file",
+        tone: "quote",
+        searchFields: [
+          quoteRef,
+          `quote #${quoteNum}`,
+          label,
+          quote.body.slice(0, 160),
+          "quote",
+          subtitle,
+          quote.source,
+          `#${num}`,
+          String(num),
+        ],
+      };
+    }
     const title = stringOrEmpty(item?.title) || stringOrEmpty(item?.identifier) || `Attachment ${num}`;
     const identifier = stringOrEmpty(item?.identifier);
     const subtitle = stringOrEmpty(item?.subtitle);
@@ -1182,10 +1236,21 @@ export function buildComposerPillLookup(
   for (const item of items) {
     const rawToken = item.insertToken;
     if (!rawToken) continue;
+    const displayLabel = stripQuotesFromAtToken(rawToken);
     if (!map.has(rawToken)) {
       map.set(rawToken, {
         rawToken,
-        displayLabel: stripQuotesFromAtToken(rawToken),
+        displayLabel,
+        tone: item.tone,
+        ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
+      });
+    }
+    // Also recognize the quote-free form so mobile native composers (which omit quotes) and
+    // cross-device synced drafts pillify identically on Mac, web, iOS, and Android.
+    if (displayLabel !== rawToken && !map.has(displayLabel)) {
+      map.set(displayLabel, {
+        rawToken: displayLabel,
+        displayLabel,
         tone: item.tone,
         ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
       });
@@ -1232,13 +1297,22 @@ export function buildSentMessagePillLookup(
   const map = buildComposerPillLookup(finalized);
 
   // Also register bare labels (without (#N) disambiguation, legacy `:N-N` single-line tokens,
-  // and legacy quote title tokens) in case attachments reordered on wire or came from older messages.
+  // unquoted forms, and legacy quote title tokens) in case attachments reordered on wire or came from older messages.
   for (const item of finalized) {
     const plainToken = formatAtTag(item.label);
+    const plainDisplay = stripQuotesFromAtToken(plainToken);
     if (!map.has(plainToken)) {
       map.set(plainToken, {
         rawToken: plainToken,
-        displayLabel: stripQuotesFromAtToken(plainToken),
+        displayLabel: plainDisplay,
+        tone: item.tone,
+        ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
+      });
+    }
+    if (plainDisplay !== plainToken && !map.has(plainDisplay)) {
+      map.set(plainDisplay, {
+        rawToken: plainDisplay,
+        displayLabel: plainDisplay,
         tone: item.tone,
         ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
       });
@@ -1246,10 +1320,19 @@ export function buildSentMessagePillLookup(
     const singleLineMatch = /^(.+):(\d+)$/.exec(item.label);
     if (singleLineMatch) {
       const legacyRangeToken = formatAtTag(`${singleLineMatch[1]}:${singleLineMatch[2]}-${singleLineMatch[2]}`);
+      const legacyDisplay = stripQuotesFromAtToken(legacyRangeToken);
       if (!map.has(legacyRangeToken)) {
         map.set(legacyRangeToken, {
           rawToken: legacyRangeToken,
-          displayLabel: stripQuotesFromAtToken(legacyRangeToken),
+          displayLabel: legacyDisplay,
+          tone: item.tone,
+          ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
+        });
+      }
+      if (legacyDisplay !== legacyRangeToken && !map.has(legacyDisplay)) {
+        map.set(legacyDisplay, {
+          rawToken: legacyDisplay,
+          displayLabel: legacyDisplay,
           tone: item.tone,
           ...(item.pillTooltip ? { tooltip: item.pillTooltip } : {}),
         });
@@ -1692,8 +1775,22 @@ export function mapPillsToMeasuredLines(
 
     for (const pill of pills) {
       if (pill.end <= lineStart || pill.start >= lineEnd) continue;
-      const sliceStart = Math.max(pill.start, lineStart) - lineStart;
-      const sliceEnd = Math.min(pill.end, lineEnd) - lineStart;
+      let sliceStart = Math.max(pill.start, lineStart) - lineStart;
+      let sliceEnd = Math.min(pill.end, lineEnd) - lineStart;
+      if (sliceEnd <= sliceStart) continue;
+
+      // Trim trailing wrap whitespace on a pill that continues onto the next line so the pill border
+      // hugs the last visible word instead of extending over an invisible line-end space.
+      if (pill.end > lineEnd) {
+        while (sliceEnd > sliceStart && (lineText[sliceEnd - 1] === " " || lineText[sliceEnd - 1] === "\t")) {
+          sliceEnd -= 1;
+        }
+      }
+      if (pill.start < lineStart) {
+        while (sliceStart < sliceEnd && (lineText[sliceStart] === " " || lineText[sliceStart] === "\t")) {
+          sliceStart += 1;
+        }
+      }
       if (sliceEnd <= sliceStart) continue;
 
       if (sliceStart > localCursor) {
@@ -2051,15 +2148,22 @@ export function diffAttachmentMentions(input: {
 
   for (let p = 0; p < prevItems.length; p += 1) {
     const prevToken = prevItems[p]!.insertToken;
+    const prevUnquoted = stripQuotesFromAtToken(prevToken);
     const n = matchedPrev[p]!;
     if (n === -1) {
       removedTokens.add(prevToken);
+      if (prevUnquoted !== prevToken) removedTokens.add(prevUnquoted);
     } else {
       const nextToken = nextItems[n]!.insertToken;
+      const nextUnquoted = stripQuotesFromAtToken(nextToken);
       if (prevToken === nextToken) {
         unchangedSurvivingTokens.add(prevToken);
+        if (prevUnquoted !== prevToken) unchangedSurvivingTokens.add(prevUnquoted);
       } else {
         renamedTokens.set(prevToken, nextToken);
+        if (prevUnquoted !== prevToken) {
+          renamedTokens.set(prevUnquoted, nextUnquoted);
+        }
       }
     }
   }
@@ -2197,6 +2301,61 @@ export function applyAttachmentRemovalToText(input: {
   const nextStart = mapOffsetThroughEdits(fallbackSel.start, edits, out.length);
   const nextEnd = mapOffsetThroughEdits(fallbackSel.end, edits, out.length);
 
+  return {
+    text: out,
+    selection: { start: nextStart, end: Math.max(nextStart, nextEnd) },
+    changed: out !== text,
+  };
+}
+
+/**
+ * Strips surrounding quotes from known `@"..."` attachment tokens for native mobile inputs so pills
+ * render cleanly as `@file name.png` without visible quotes, inserting a space if glued to following text.
+ */
+export function stripQuotesFromKnownPills(input: {
+  text: string;
+  lookup: ReadonlyMap<string, PillDescriptor>;
+  activeMention?: MentionRange | null;
+  selection?: { start: number; end: number };
+}): { text: string; selection: { start: number; end: number }; changed: boolean } {
+  const { text, lookup, activeMention } = input;
+  const fallbackSel = input.selection ?? { start: text.length, end: text.length };
+  if (!text || lookup.size === 0 || !text.includes('@"')) {
+    return { text, selection: fallbackSel, changed: false };
+  }
+
+  const ranges = findPillRanges(text, lookup, { activeMention });
+  if (ranges.length === 0) {
+    return { text, selection: fallbackSel, changed: false };
+  }
+
+  let out = "";
+  let cursor = 0;
+  const edits: TextEditOp[] = [];
+
+  for (const range of ranges) {
+    if (range.start < cursor) continue;
+    if (range.rawToken === range.displayLabel || !range.rawToken.startsWith('@"')) continue;
+    if (range.start > cursor) {
+      out += text.slice(cursor, range.start);
+    }
+    const nextChar = range.end < text.length ? text[range.end]! : "";
+    const needsSpacer = nextChar.length > 0 && !isValidBoundaryAfterToken(text, range.end, range.displayLabel);
+    const replacement = needsSpacer ? `${range.displayLabel} ` : range.displayLabel;
+    out += replacement;
+    edits.push({ origStart: range.start, origEnd: range.end, replLen: replacement.length });
+    cursor = range.end;
+  }
+
+  if (edits.length === 0) {
+    return { text, selection: fallbackSel, changed: false };
+  }
+  if (cursor < text.length) {
+    out += text.slice(cursor);
+  }
+
+  const nextStart = mapOffsetThroughEdits(fallbackSel.start, edits, out.length);
+  const nextEnd = mapOffsetThroughEdits(fallbackSel.end, edits, out.length);
   return {
     text: out,
     selection: { start: nextStart, end: Math.max(nextStart, nextEnd) },

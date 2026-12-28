@@ -51,9 +51,11 @@ interface ResolvedTabDragStart {
 }
 
 interface ActiveTabDrag extends ResolvedTabDragStart {
+  sourceTarget: EventTarget | null;
   startX: number;
   startY: number;
   active: boolean;
+  nativeDragCancelled: boolean;
   hoveredZone: ActiveComposerZone | null;
 }
 
@@ -632,15 +634,28 @@ export function installUniversalDropController(): () => void {
     tabDrag = null;
   };
 
-  // Cleanly tear down Paseo's active @dnd-kit (v0.22) or @/dnd (v0.23) tab drag without firing split/reorder or Escape.
-  const cancelNativeTabDrag = (pointerId: number) => {
+  // Cleanly tear down Paseo's active @dnd-kit (v0.22 on document) or @/dnd (v0.23 on window) tab drag.
+  const cancelNativeTabDrag = (pointerId: number, sourceTarget?: EventTarget | null) => {
     try {
-      const cancelEvent =
-        typeof PointerEvent !== "undefined"
-          ? new PointerEvent("pointercancel", { pointerId, bubbles: true, cancelable: true })
-          : new Event("pointercancel", { bubbles: true, cancelable: true });
-      syntheticCancels.add(cancelEvent);
-      window.dispatchEvent(cancelEvent);
+      const dispatchOn = (target: EventTarget) => {
+        const cancelEvent =
+          typeof PointerEvent !== "undefined"
+            ? new PointerEvent("pointercancel", {
+                pointerId,
+                isPrimary: true,
+                bubbles: true,
+                cancelable: true,
+              })
+            : new Event("pointercancel", { bubbles: true, cancelable: true });
+        syntheticCancels.add(cancelEvent);
+        target.dispatchEvent(cancelEvent);
+      };
+      // Dispatching on a connected target or document hits @dnd-kit's document listener AND bubbles to window (@/dnd).
+      if (sourceTarget instanceof Node && sourceTarget.isConnected) {
+        dispatchOn(sourceTarget);
+      } else {
+        dispatchOn(document);
+      }
     } catch {
       // Ignore synthetic PointerEvent construction errors in non-standard environments.
     }
@@ -730,9 +745,11 @@ export function installUniversalDropController(): () => void {
     if (!resolved) return;
     tabDrag = {
       ...resolved,
+      sourceTarget: event.target,
       startX: event.clientX,
       startY: event.clientY,
       active: false,
+      nativeDragCancelled: false,
       hoveredZone: null,
     };
   };
@@ -752,6 +769,18 @@ export function installUniversalDropController(): () => void {
     }
 
     const hovered = findComposerZoneAtPoint(event.clientX, event.clientY);
+
+    // Once a topbar tab leaves the tab bar downward (or hovers any composer), immediately cancel Paseo's
+    // native drag on document/window so WorkspaceTabDragGhost never trails or gets glued to the cursor.
+    if (
+      !tabDrag.nativeDragCancelled &&
+      (hovered !== null ||
+        (tabDrag.sourceKind === "topbar" && event.clientY > tabDrag.sourceBottomY + 12))
+    ) {
+      tabDrag.nativeDragCancelled = true;
+      cancelNativeTabDrag(event.pointerId, tabDrag.sourceTarget);
+    }
+
     if (hovered !== tabDrag.hoveredZone) {
       if (tabDrag.hoveredZone) {
         tabDrag.hoveredZone.dropContainer.removeAttribute(DROP_ACTIVE_ATTR);
@@ -785,17 +814,21 @@ export function installUniversalDropController(): () => void {
       markTabAttachedToComposer();
       event.preventDefault();
       event.stopImmediatePropagation();
-      cancelNativeTabDrag(event.pointerId);
+      if (!current.nativeDragCancelled) {
+        cancelNativeTabDrag(event.pointerId, current.sourceTarget);
+      }
       suppressNextClickOnce();
       dropZone.inputElement.focus();
       return;
     }
 
-    // Released a topbar tab below its tab strip (outside any composer): cancel native drag so split-pane never fires.
+    // Released a topbar tab below its tab strip (outside any composer): ensure native drag is cancelled.
     if (current.sourceKind === "topbar" && event.clientY > current.sourceBottomY + 12) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      cancelNativeTabDrag(event.pointerId);
+      if (!current.nativeDragCancelled) {
+        cancelNativeTabDrag(event.pointerId, current.sourceTarget);
+      }
       suppressNextClickOnce();
     }
   };
