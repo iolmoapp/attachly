@@ -1557,6 +1557,239 @@ export function detectThemeModeFromForeground(color: unknown): "dark" | "light" 
   return luminance >= 128 ? "dark" : "light";
 }
 
+export interface MeasuredTextLine {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface LinePillSegment {
+  kind: "text" | "pill";
+  text: string;
+  key: string;
+}
+
+export interface LinePillRow {
+  lineIndex: number;
+  lineX: number;
+  lineY: number;
+  lineHeight: number;
+  segments: LinePillSegment[];
+}
+
+/**
+ * Mirrors Paseo's patched Android `PasteInputEditText.getExtendedPaddingTop()` so underlay pill
+ * rows stay vertically aligned with EditText's centered single-line and bottom-anchored bounds.
+ */
+export function computeAndroidExtendedPaddingTop(input: {
+  inputHeight: number;
+  paddingTop: number;
+  paddingBottom: number;
+  intrinsicMin: number;
+  contentHeight: number;
+  firstLineHeight: number;
+  lineCount: number;
+}): number {
+  const {
+    inputHeight,
+    paddingTop,
+    paddingBottom,
+    intrinsicMin,
+    contentHeight,
+    firstLineHeight,
+    lineCount,
+  } = input;
+  if (intrinsicMin <= 0 || inputHeight <= 0 || contentHeight <= 0 || lineCount <= 0) {
+    return 0;
+  }
+  const viewport = Math.max(0, inputHeight - paddingTop - paddingBottom);
+  const lineBox = viewport <= intrinsicMin && lineCount > 1 ? firstLineHeight : contentHeight;
+  const inset = Math.max(0, Math.min(viewport, intrinsicMin) - lineBox) / 2;
+  const bottomAnchor = Math.max(0, viewport - Math.max(intrinsicMin, contentHeight));
+  return inset + bottomAnchor;
+}
+
+/**
+ * Maps canonical pill ranges `[start, end)` in `text` onto React Native `onTextLayout` lines,
+ * handling iOS trailing newlines/spaces, Android stripped wrap boundaries, and multi-line pills.
+ */
+export function mapPillsToMeasuredLines(
+  text: string,
+  pills: readonly Pick<PillRange, "start" | "end">[],
+  lines: readonly MeasuredTextLine[],
+): LinePillRow[] {
+  if (!text || pills.length === 0 || lines.length === 0) {
+    return [];
+  }
+
+  const rows: LinePillRow[] = [];
+  let cursor = 0;
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex]!;
+    const rawLineText = (line.text ?? "").replace(/\u200B/g, "");
+    const strippedLine = rawLineText.replace(/[\r\n]+$/, "");
+    let lineStart = cursor;
+    let lineEnd = cursor;
+
+    if (rawLineText.length > 0 && text.startsWith(rawLineText, cursor)) {
+      lineStart = cursor;
+      lineEnd = cursor + strippedLine.length;
+      cursor += rawLineText.length;
+    } else if (strippedLine.length === 0) {
+      // Blank line: consume one explicit newline if present.
+      lineStart = cursor;
+      lineEnd = cursor;
+      if (text.startsWith("\r\n", cursor)) {
+        cursor += 2;
+      } else if (text[cursor] === "\n" || text[cursor] === "\r") {
+        cursor += 1;
+      }
+    } else {
+      // Android StaticLayout strips `\n` (and occasionally a soft-wrap space) between lines.
+      let matchedPos = -1;
+      const maxScan = Math.min(text.length, cursor + 3);
+      for (let probe = cursor; probe <= maxScan; probe += 1) {
+        if (text.startsWith(strippedLine, probe)) {
+          matchedPos = probe;
+          break;
+        }
+      }
+      if (matchedPos === -1) {
+        // Fallback when user just typed characters after an already-measured line prefix.
+        const maxPrefix = Math.min(strippedLine.length, text.length - cursor);
+        let shared = 0;
+        while (
+          shared < maxPrefix &&
+          strippedLine.charCodeAt(shared) === text.charCodeAt(cursor + shared)
+        ) {
+          shared += 1;
+        }
+        if (shared === 0) continue;
+        lineStart = cursor;
+        lineEnd = cursor + shared;
+        cursor = lineEnd;
+      } else {
+        lineStart = matchedPos;
+        lineEnd = matchedPos + strippedLine.length;
+        cursor = lineEnd;
+        if (text.startsWith("\r\n", cursor)) {
+          cursor += 2;
+        } else if (text[cursor] === "\n" || text[cursor] === "\r") {
+          cursor += 1;
+        }
+      }
+    }
+
+    if (lineEnd <= lineStart) continue;
+
+    const lineText = text.slice(lineStart, lineEnd);
+    const segments: LinePillSegment[] = [];
+    let localCursor = 0;
+    let hasPillOnLine = false;
+
+    for (const pill of pills) {
+      if (pill.end <= lineStart || pill.start >= lineEnd) continue;
+      const sliceStart = Math.max(pill.start, lineStart) - lineStart;
+      const sliceEnd = Math.min(pill.end, lineEnd) - lineStart;
+      if (sliceEnd <= sliceStart) continue;
+
+      if (sliceStart > localCursor) {
+        segments.push({
+          kind: "text",
+          text: lineText.slice(localCursor, sliceStart),
+          key: `l${lineIndex}-t${localCursor}`,
+        });
+      }
+      segments.push({
+        kind: "pill",
+        text: lineText.slice(sliceStart, sliceEnd),
+        key: `l${lineIndex}-p${sliceStart}`,
+      });
+      localCursor = sliceEnd;
+      hasPillOnLine = true;
+    }
+
+    if (hasPillOnLine) {
+      rows.push({
+        lineIndex,
+        lineX: Number.isFinite(line.x) ? line.x : 0,
+        lineY: Number.isFinite(line.y) ? line.y : 0,
+        lineHeight: Number.isFinite(line.height) && line.height > 0 ? line.height : 20,
+        segments,
+      });
+    }
+  }
+
+  return rows;
+}
+
+/**
+ * Computes floating "Add to chat" vertical position respecting the user's preferred placement
+ * (`below` by default so mobile text-selection menus above highlighted text never overlap).
+ */
+export function computeQuotePopoverTop(input: {
+  anchorTop: number;
+  anchorBottom: number;
+  buttonHeight: number;
+  viewportHeight: number;
+  preferred: "below" | "above";
+  gap?: number;
+  margin?: number;
+  externalRect?: { left: number; right: number; top: number; bottom: number } | null;
+  buttonLeft?: number;
+  buttonWidth?: number;
+}): number {
+  const gap = input.gap ?? 10;
+  const margin = input.margin ?? 12;
+  const aboveTop = input.anchorTop - input.buttonHeight - gap;
+  const rawBelowTop = input.anchorBottom + gap;
+  const maxTop = Math.max(margin, input.viewportHeight - input.buttonHeight - margin);
+  const clampedBelowTop = Math.min(maxTop, rawBelowTop);
+  const fitsBelow = rawBelowTop + input.buttonHeight <= input.viewportHeight - margin;
+  const fitsAbove = aboveTop >= margin;
+
+  let top =
+    input.preferred === "above"
+      ? fitsAbove
+        ? aboveTop
+        : clampedBelowTop
+      : fitsBelow
+        ? rawBelowTop
+        : fitsAbove
+          ? aboveTop
+          : clampedBelowTop;
+
+  const ext = input.externalRect;
+  if (ext && input.buttonLeft !== undefined && input.buttonWidth !== undefined) {
+    const overlaps = (candidateTop: number) =>
+      input.buttonLeft! < ext.right + 4 &&
+      input.buttonLeft! + input.buttonWidth! + 4 > ext.left &&
+      candidateTop < ext.bottom + 4 &&
+      candidateTop + input.buttonHeight + 4 > ext.top;
+    if (overlaps(top)) {
+      if (input.preferred === "below") {
+        const pushedBelow = ext.bottom + 6;
+        if (pushedBelow + input.buttonHeight <= input.viewportHeight - margin) {
+          top = pushedBelow;
+        } else if (fitsAbove && !overlaps(aboveTop)) {
+          top = aboveTop;
+        }
+      } else {
+        if (fitsBelow && !overlaps(rawBelowTop)) {
+          top = rawBelowTop;
+        } else {
+          top = Math.max(margin, ext.top - input.buttonHeight - 6);
+        }
+      }
+    }
+  }
+
+  return Math.max(margin, Math.min(maxTop, top));
+}
+
 export function computePillArrowTarget(input: {
   cursor: number;
   direction: "left" | "right";

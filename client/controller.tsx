@@ -15,12 +15,13 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { Platform, Text, View, type StyleProp, type TextStyle } from "react-native";
+import { Platform, Pressable, View } from "react-native";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import {
   extractComposerAttachments,
   extractComposerFromFiber,
+  type OnChangeAttachmentsFn,
   type ReactFiberLike,
 } from "../shared/composer-fiber";
 import {
@@ -58,6 +59,7 @@ import {
   serializeWorkspaceFileDragPayload,
 } from "../shared/paths";
 import {
+  addQuoteToLiveComposer,
   getAttachlyIconUri,
   getAttachedFolderPaths,
   getFolderRegistryVersion,
@@ -66,12 +68,13 @@ import {
   isAttachedFolder,
   lookupRecoveredUserMessage,
   registerAttachedFolder,
+  registerLiveComposer,
   registerQuotedMessage,
   rememberWorkspaceRoot,
   requestAgentMessageAttachments,
   subscribeFolderRegistry,
 } from "./folder-registry";
-import { AttachlyNativeComposerInput, buildNativeMessagePillStyle } from "./native-editor";
+import { AttachlyNativeComposerInput, AttachlyNativeMessageText } from "./native-editor";
 import { AttachlyRichComposerInput } from "./rich-editor";
 import { installSelectionQuoteController } from "./selection-quote";
 import { installAttachlyStyles } from "./styles";
@@ -235,6 +238,67 @@ function MutedIcon({ name, size }: { name: string; size: number }) {
   );
 }
 
+const NATIVE_QUOTE_BTN_STYLE = {
+  width: 24,
+  height: 24,
+  alignItems: "center" as const,
+  justifyContent: "center" as const,
+  borderRadius: 6,
+};
+
+function NativeQuoteMessageButton({
+  messageText,
+  agentId,
+  serverId,
+}: {
+  messageText: string;
+  agentId?: string;
+  serverId?: string;
+}) {
+  const [added, setAdded] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handlePress = useCallback(() => {
+    const ok = addQuoteToLiveComposer({
+      text: messageText,
+      source: "user",
+      agentId,
+      serverId,
+    });
+    if (!ok) return;
+    setAdded(true);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setAdded(false);
+    }, 900);
+  }, [agentId, messageText, serverId]);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Add to chat"
+      hitSlop={6}
+      onPress={handlePress}
+      style={({ pressed }) => [NATIVE_QUOTE_BTN_STYLE, { opacity: pressed ? 0.55 : 1 }]}
+    >
+      <Icon
+        name={added ? "Check" : "MessageSquarePlus"}
+        size={14}
+        color={added ? "#22c55e" : FALLBACK_MUTED_ICON_COLOR}
+      />
+    </Pressable>
+  );
+}
+
 interface RestoredWorkspaceDisplayInfo {
   path: string;
   subtitle: string;
@@ -262,11 +326,25 @@ interface AnchorAttachmentsContextValue {
 }
 
 interface UserMessageContextValue {
+  agentId?: string;
+  serverId?: string;
+  messageText: string;
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   hasAttachments: boolean;
   folderByTitle: ReadonlyMap<string, string>;
   quoteSourceByTitle: ReadonlyMap<string, MessageQuoteSource>;
   customAttachmentByTitle: ReadonlyMap<string, CustomTextAttachmentDisplayInfo>;
+}
+
+interface AssistantMessageContextValue {
+  serverId?: string;
+}
+
+interface NativeContextMenuItem {
+  text: string;
+  icon?: string;
+  visible?: boolean;
+  onPress: (event: { text: string; selection?: { start: number; end: number } }) => void;
 }
 
 interface AssistantFileLinkContextValue {
@@ -283,8 +361,11 @@ interface MarkdownLinkContextValue {
 const AttachlyPopoverCtx = createContext<PopoverOverride | null>(null);
 const AttachlyComposerEditorCtx = createContext<ComposerEditorContextValue | null>(null);
 const AttachlyInsideNativeComposerInputCtx = createContext<boolean>(false);
+const AttachlyInsideComposerObserverCtx = createContext<boolean>(false);
 const AttachlyAnchorAttachmentsCtx = createContext<AnchorAttachmentsContextValue | null>(null);
 const AttachlyUserMessageCtx = createContext<UserMessageContextValue | null>(null);
+const AttachlyAssistantMessageCtx = createContext<AssistantMessageContextValue | null>(null);
+const AttachlyInsideNativeMarkdownCtx = createContext<boolean>(false);
 const AttachlyExplorerCtx = createContext<ExplorerContextValue | null>(null);
 const AttachlyFolderRowCtx = createContext<FolderRowContextValue | null>(null);
 const AttachlyFolderMenuCtx = createContext<FolderMenuContextValue | null>(null);
@@ -502,6 +583,57 @@ function isUserMessageTextProps(props: Record<string, unknown>): boolean {
       props.selectable === true &&
       (typeof props.children === "string" || Array.isArray(props.children)),
   );
+}
+
+function isNativeInteractiveComposerProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS === "web") return false;
+  const textSource = asRecord(props.textSource);
+  return Boolean(
+    "isPaneFocused" in props &&
+      typeof props.agentId === "string" &&
+      typeof props.serverId === "string" &&
+      Array.isArray(props.attachments) &&
+      typeof props.onChangeAttachments === "function" &&
+      typeof props.onChangeText === "function" &&
+      textSource &&
+      typeof textSource.subscribe === "function" &&
+      typeof textSource.getSnapshot === "function" &&
+      props.readOnly !== true &&
+      props.inputMode !== "readOnly" &&
+      props.inputMode !== "terminal",
+  );
+}
+
+function isNativeAssistantMessageContainerProps(props: Record<string, unknown>): boolean {
+  return Platform.OS !== "web" && props.testID === "assistant-message" && "children" in props;
+}
+
+function isNativeEnrichedMarkdownProps(props: Record<string, unknown>): boolean {
+  return Boolean(
+    Platform.OS !== "web" &&
+      typeof props.markdown === "string" &&
+      props.selectable === true &&
+      "md4cFlags" in props &&
+      ("markdownStyle" in props || "uniProps" in props) &&
+      !("onContextMenuItemPress" in props),
+  );
+}
+
+function isNativeUserMessageTrailingRowProps(props: Record<string, unknown>): boolean {
+  return Platform.OS !== "web" && props.testID === "user-message-trailing-row" && "children" in props;
+}
+
+function extractServerIdFromChildren(children: unknown): string | undefined {
+  if (!children) return undefined;
+  const list = Array.isArray(children) ? children : [children];
+  for (const child of list) {
+    if (!isValidElement(child)) continue;
+    const childProps = asRecord(child.props);
+    if (typeof childProps?.serverId === "string" && childProps.serverId.length > 0) {
+      return childProps.serverId;
+    }
+  }
+  return undefined;
 }
 
 function isAssistantFileLinkResolverProviderProps(props: Record<string, unknown>): boolean {
@@ -1195,6 +1327,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const propAttachments = Array.isArray(rest.attachments) ? rest.attachments : [];
     const rawMessage = typeof rest.message === "string" ? rest.message : "";
     const agentId = typeof rest.agentId === "string" ? rest.agentId : undefined;
+    const serverId = typeof rest.serverId === "string" ? rest.serverId : undefined;
 
     const lookupKey =
       (typeof rest.messageId === "string" && rest.messageId) ||
@@ -1292,13 +1425,26 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
 
     const ctxValue = useMemo<UserMessageContextValue>(
       () => ({
+        agentId,
+        serverId,
+        messageText: effectiveMessage,
         pillLookup,
         hasAttachments: images.length > 0 || effectiveAttachments.length > 0,
         folderByTitle,
         quoteSourceByTitle,
         customAttachmentByTitle,
       }),
-      [customAttachmentByTitle, effectiveAttachments.length, folderByTitle, images.length, pillLookup, quoteSourceByTitle],
+      [
+        agentId,
+        customAttachmentByTitle,
+        effectiveAttachments.length,
+        effectiveMessage,
+        folderByTitle,
+        images.length,
+        pillLookup,
+        quoteSourceByTitle,
+        serverId,
+      ],
     );
 
     const nextProps =
@@ -1316,12 +1462,35 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const { __attachlyOrigType: OrigType, ...rest } = rawProps;
     const msgCtx = useContext(AttachlyUserMessageCtx);
     const isWeb = Platform.OS === "web";
-    const nativePillStyle = useMemo<TextStyle | null>(
-      () => (!isWeb && msgCtx ? buildNativeMessagePillStyle(rest.style as StyleProp<TextStyle>) : null),
-      [isWeb, msgCtx, rest.style],
-    );
     if (!msgCtx) {
       return renderOrig(OrigType, rest);
+    }
+
+    if (!isWeb) {
+      let plainText: string | null = null;
+      if (typeof rest.children === "string") {
+        plainText = rest.children;
+      } else if (
+        Array.isArray(rest.children) &&
+        rest.children.every((part) => typeof part === "string")
+      ) {
+        plainText = rest.children.join("");
+      }
+      if (plainText === null) {
+        return renderOrig(OrigType, rest);
+      }
+      const segments = segmentTextWithPills(plainText, msgCtx.pillLookup, {
+        fallbackQuotedMentions: msgCtx.hasAttachments,
+      });
+      if (!segments.some((seg) => seg.kind === "pill")) {
+        return renderOrig(OrigType, rest);
+      }
+      return origJsx(AttachlyNativeMessageText, {
+        OrigType,
+        origJsx,
+        segments,
+        passthroughProps: rest,
+      });
     }
 
     const renderTextRun = (rawText: string, keyPrefix: string): { changed: boolean; nodes: ReactNode[] } => {
@@ -1335,23 +1504,13 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         if (seg.kind === "text") {
           return seg.text;
         }
-        if (isWeb) {
-          return origJsx(
-            "span",
-            {
-              className: `attachly-pill attachly-message-pill attachly-pill--${seg.tone}`,
-              "data-attachly-pill": "true",
-              "data-tone": seg.tone,
-              ...(seg.tooltip ? { title: seg.tooltip } : {}),
-              children: seg.displayLabel,
-            },
-            `${keyPrefix}pill-${seg.start}`,
-          ) as ReactNode;
-        }
         return origJsx(
-          Text,
+          "span",
           {
-            style: nativePillStyle,
+            className: `attachly-pill attachly-message-pill attachly-pill--${seg.tone}`,
+            "data-attachly-pill": "true",
+            "data-tone": seg.tone,
+            ...(seg.tooltip ? { title: seg.tooltip } : {}),
             children: seg.displayLabel,
           },
           `${keyPrefix}pill-${seg.start}`,
@@ -1392,6 +1551,117 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     }
 
     return renderOrig(OrigType, rest);
+  }
+
+  function AttachlyComposerObserverBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      agentId: string;
+      serverId: string;
+      isPaneFocused?: boolean;
+      onChangeAttachments: OnChangeAttachmentsFn;
+      [key: string]: unknown;
+    };
+    const alreadyInside = useContext(AttachlyInsideComposerObserverCtx);
+    const agentId = rest.agentId;
+    const serverId = rest.serverId;
+    const isFocused = rest.isPaneFocused !== false;
+    const onChangeAttachments = rest.onChangeAttachments;
+
+    useEffect(() => {
+      if (alreadyInside || !agentId || !serverId || typeof onChangeAttachments !== "function") {
+        return;
+      }
+      return registerLiveComposer({
+        agentId,
+        serverId,
+        isFocused,
+        onChangeAttachments,
+      });
+    }, [agentId, alreadyInside, isFocused, onChangeAttachments, serverId]);
+
+    if (alreadyInside) {
+      return renderOrig(OrigType, rest);
+    }
+    return origJsx(AttachlyInsideComposerObserverCtx.Provider, {
+      value: true,
+      children: renderOrig(OrigType, rest),
+    });
+  }
+
+  function AttachlyAssistantMessageBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const serverId = extractServerIdFromChildren(rest.children);
+    const ctxValue = useMemo<AssistantMessageContextValue>(() => ({ serverId }), [serverId]);
+    return origJsx(AttachlyAssistantMessageCtx.Provider, {
+      value: ctxValue,
+      children: renderOrig(OrigType, rest),
+    });
+  }
+
+  function AttachlyNativeMarkdownQuoteBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const assistantCtx = useContext(AttachlyAssistantMessageCtx);
+    const alreadyInside = useContext(AttachlyInsideNativeMarkdownCtx);
+    const existingItems = rest.contextMenuItems as readonly NativeContextMenuItem[] | undefined;
+    const serverId = assistantCtx?.serverId;
+
+    const mergedContextMenuItems = useMemo<readonly NativeContextMenuItem[] | undefined>(() => {
+      if (!assistantCtx || alreadyInside) return existingItems;
+      const list = Array.isArray(existingItems) ? existingItems : [];
+      if (list.some((item) => item?.text === "Add to chat")) {
+        return list;
+      }
+      return [
+        ...list,
+        {
+          text: "Add to chat",
+          icon: "quote.bubble",
+          onPress: ({ text }) => {
+            if (typeof text === "string" && text.trim().length > 0) {
+              addQuoteToLiveComposer({
+                text,
+                source: "assistant",
+                serverId,
+              });
+            }
+          },
+        },
+      ];
+    }, [alreadyInside, assistantCtx, existingItems, serverId]);
+
+    if (!assistantCtx || alreadyInside) {
+      return renderOrig(OrigType, rest);
+    }
+
+    return origJsx(AttachlyInsideNativeMarkdownCtx.Provider, {
+      value: true,
+      children: renderOrig(OrigType, {
+        ...rest,
+        contextMenuItems: mergedContextMenuItems,
+      }),
+    });
+  }
+
+  function AttachlyUserMessageTrailingRowBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const msgCtx = useContext(AttachlyUserMessageCtx);
+    if (!msgCtx || msgCtx.messageText.trim().length === 0) {
+      return renderOrig(OrigType, rest);
+    }
+    const quoteBtn = origJsx(
+      NativeQuoteMessageButton,
+      {
+        messageText: msgCtx.messageText,
+        agentId: msgCtx.agentId,
+        serverId: msgCtx.serverId,
+      },
+      "attachly-native-quote-user-msg",
+    );
+    const nextChildren = Array.isArray(rest.children)
+      ? [...rest.children, quoteBtn]
+      : [rest.children, quoteBtn];
+    return renderOrig(OrigType, { ...rest, children: nextChildren });
   }
 
   function AttachlyPopoverBridge(rawProps: Record<string, unknown>) {
@@ -1985,8 +2255,14 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyRichComposerInputBridge,
     AttachlyRichComposerInput,
     AttachlyNativeComposerInput,
+    AttachlyNativeMessageText,
+    AttachlyComposerObserverBridge,
+    AttachlyAssistantMessageBridge,
+    AttachlyNativeMarkdownQuoteBridge,
     AttachlyUserMessageBridge,
     AttachlyUserMessageTextBridge,
+    AttachlyUserMessageTrailingRowBridge,
+    NativeQuoteMessageButton,
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
@@ -2006,8 +2282,12 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyAnchorBridge,
     AttachlyAutocompleteBinding,
     AttachlyRichComposerInputBridge,
+    AttachlyComposerObserverBridge,
+    AttachlyAssistantMessageBridge,
+    AttachlyNativeMarkdownQuoteBridge,
     AttachlyUserMessageBridge,
     AttachlyUserMessageTextBridge,
+    AttachlyUserMessageTrailingRowBridge,
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
@@ -2055,6 +2335,14 @@ export function installAttachlyController(): () => void {
         ) {
           const resolvedKey = key !== undefined ? key : props.key;
 
+          if (isNativeInteractiveComposerProps(props)) {
+            return origJsx(
+              wrappers.AttachlyComposerObserverBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
           if (isAutocompleteAnchorProps(props)) {
             return origJsx(
               wrappers.AttachlyAnchorBridge,
@@ -2079,6 +2367,22 @@ export function installAttachlyController(): () => void {
             );
           }
 
+          if (isNativeAssistantMessageContainerProps(props)) {
+            return origJsx(
+              wrappers.AttachlyAssistantMessageBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isNativeEnrichedMarkdownProps(props)) {
+            return origJsx(
+              wrappers.AttachlyNativeMarkdownQuoteBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
           if (isUserMessageProps(props)) {
             return origJsx(
               wrappers.AttachlyUserMessageBridge,
@@ -2090,6 +2394,14 @@ export function installAttachlyController(): () => void {
           if (isUserMessageTextProps(props)) {
             return origJsx(
               wrappers.AttachlyUserMessageTextBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isNativeUserMessageTrailingRowProps(props)) {
+            return origJsx(
+              wrappers.AttachlyUserMessageTrailingRowBridge,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );

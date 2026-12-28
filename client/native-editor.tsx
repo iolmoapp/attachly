@@ -1,5 +1,4 @@
 import {
-  createElement,
   forwardRef,
   useCallback,
   useEffect,
@@ -16,19 +15,24 @@ import {
   StyleSheet,
   Text,
   View,
+  type LayoutChangeEvent,
   type NativeSyntheticEvent,
   type StyleProp,
   type TextInputScrollEventData,
+  type TextLayoutEventData,
   type TextStyle,
   type ViewStyle,
 } from "react-native";
 import {
+  computeAndroidExtendedPaddingTop,
   computeNativePillBackspaceEdit,
   detectThemeModeFromForeground,
   findPillRanges,
-  segmentTextWithPills,
+  mapPillsToMeasuredLines,
+  type MeasuredTextLine,
   type MentionRange,
   type PillDescriptor,
+  type TextSegment,
 } from "../shared/mentions";
 import type { EditingTextInputHandleLike } from "./rich-editor";
 
@@ -46,6 +50,7 @@ export interface NativeComposerInputProps {
   multiline?: boolean;
   allowFontScaling?: boolean;
   placeholderTextColor?: string;
+  androidIntrinsicHeight?: { minHeight?: number; maxHeight?: number } | null;
   style?: StyleProp<TextStyle>;
   onChangeText?: (nextText: string) => void;
   onSelectionChange?: (event: {
@@ -55,31 +60,56 @@ export interface NativeComposerInputProps {
     };
   }) => void;
   onScroll?: (event: NativeSyntheticEvent<TextInputScrollEventData>) => void;
+  onLayout?: (event: LayoutChangeEvent) => void;
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   activeMention: MentionRange | null;
   lastInsertedPillEndRef: { current: number | null };
   textSource?: NativeComposerTextSource | null;
 }
 
+export interface NativeMessageTextProps {
+  OrigType: unknown;
+  origJsx: OrigJsxFn;
+  segments: readonly TextSegment[];
+  passthroughProps: Record<string, unknown>;
+}
+
 // Non-zero 1/255 alpha avoids Android Fabric treating `transparent` (0) as unset inherited color.
 const INVISIBLE_NATIVE_TEXT_COLOR = "rgba(0, 0, 0, 0.005)";
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_SNAPSHOT = () => "";
+const CLIP_BLEED_X = 5;
+const CLIP_BLEED_Y = 3;
 
 const NATIVE_PILL_PALETTE = {
   dark: {
-    fill: "rgba(148, 163, 184, 0.24)",
-    text: "#e2e8f0",
+    fill: "rgba(148, 163, 184, 0.16)",
+    border: "rgba(148, 163, 184, 0.42)",
+    text: "#cbd5e1",
   },
   light: {
-    fill: "rgba(100, 116, 139, 0.17)",
-    text: "#334155",
+    fill: "rgba(100, 116, 139, 0.12)",
+    border: "rgba(100, 116, 139, 0.36)",
+    text: "#475569",
   },
 } as const;
 
-const MIRROR_CLIP_STYLE: ViewStyle = {
-  ...StyleSheet.absoluteFillObject,
+// Explicit literal absolute layout (never StyleSheet.absoluteFillObject) so overlays never enter flow.
+const PILL_CLIP_STYLE: ViewStyle = {
+  position: "absolute",
+  top: -CLIP_BLEED_Y,
+  bottom: -CLIP_BLEED_Y,
+  left: -CLIP_BLEED_X,
+  right: -CLIP_BLEED_X,
   overflow: "hidden",
+};
+
+const MEASURE_TEXT_BASE_STYLE: TextStyle = {
+  position: "absolute",
+  top: 0,
+  left: 0,
+  right: 0,
+  opacity: 0,
 };
 
 const COMPACT_WRAPPER_STYLE: ViewStyle = {
@@ -95,6 +125,10 @@ const FULLSCREEN_WRAPPER_STYLE: ViewStyle = {
   minHeight: 0,
 };
 
+const MESSAGE_WRAPPER_STYLE: ViewStyle = {
+  position: "relative",
+};
+
 export function resolveNativeThemeMode(
   style: StyleProp<TextStyle>,
   fallbackColor?: unknown,
@@ -107,18 +141,32 @@ export function resolveNativeThemeMode(
   return Appearance.getColorScheme() === "light" ? "light" : "dark";
 }
 
-export function buildNativeMessagePillStyle(style: StyleProp<TextStyle>): TextStyle {
-  const flat = StyleSheet.flatten(style);
-  const mode = resolveNativeThemeMode(style);
-  const palette = NATIVE_PILL_PALETTE[mode];
-  const baseFontSize = typeof flat?.fontSize === "number" ? flat.fontSize : undefined;
+function buildRoundedPillBoxStyle(palette: { fill: string; border: string }): ViewStyle {
   return {
     backgroundColor: palette.fill,
-    color: palette.text,
-    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
-    fontWeight: "500",
-    ...(baseFontSize !== undefined
-      ? { fontSize: Math.max(11, Math.round(baseFontSize * 0.92)) }
+    borderColor: palette.border,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 3,
+    // 1px border + 3px padding on each side = 4px overhang; -4px margin keeps horizontal advance exact.
+    marginHorizontal: -4,
+    paddingVertical: Platform.OS === "ios" ? 1 : 0,
+  };
+}
+
+function extractTypographyStyle(flat: TextStyle): TextStyle {
+  return {
+    ...(flat.fontFamily !== undefined ? { fontFamily: flat.fontFamily } : {}),
+    ...(flat.fontSize !== undefined ? { fontSize: flat.fontSize } : {}),
+    ...(flat.fontWeight !== undefined ? { fontWeight: flat.fontWeight } : {}),
+    ...(flat.fontStyle !== undefined ? { fontStyle: flat.fontStyle } : {}),
+    ...(flat.fontVariant !== undefined ? { fontVariant: flat.fontVariant } : {}),
+    ...(flat.letterSpacing !== undefined ? { letterSpacing: flat.letterSpacing } : {}),
+    ...(flat.lineHeight !== undefined ? { lineHeight: flat.lineHeight } : {}),
+    ...(flat.textAlign !== undefined ? { textAlign: flat.textAlign } : {}),
+    ...(flat.writingDirection !== undefined ? { writingDirection: flat.writingDirection } : {}),
+    ...(flat.includeFontPadding !== undefined
+      ? { includeFontPadding: flat.includeFontPadding }
       : {}),
   };
 }
@@ -135,10 +183,43 @@ function resolvePaddingNumber(
   return fallback;
 }
 
+function normalizeMeasuredLines(
+  rawLines: readonly { text?: string; x?: number; y?: number; width?: number; height?: number }[],
+): MeasuredTextLine[] {
+  return rawLines.map((line) => ({
+    text: (typeof line.text === "string" ? line.text : "").replace(/\u200B/g, ""),
+    x: typeof line.x === "number" && Number.isFinite(line.x) ? line.x : 0,
+    y: typeof line.y === "number" && Number.isFinite(line.y) ? line.y : 0,
+    width: typeof line.width === "number" && Number.isFinite(line.width) ? line.width : 0,
+    height: typeof line.height === "number" && Number.isFinite(line.height) ? line.height : 0,
+  }));
+}
+
+function areMeasuredLinesEqual(
+  prev: readonly MeasuredTextLine[],
+  next: readonly MeasuredTextLine[],
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (
+      a.text !== b.text ||
+      Math.abs(a.x - b.x) >= 0.5 ||
+      Math.abs(a.y - b.y) >= 0.5 ||
+      Math.abs(a.width - b.width) >= 0.5 ||
+      Math.abs(a.height - b.height) >= 0.5
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Native iOS & Android composer wrapper that keeps Paseo's real PasteInput/TextInput on top
- * (preserving Gboard/iOS IME, paste, cursor, and selection) while rendering pixel-aligned
- * neutral-grey pill highlights behind confirmed `@` attachment tags and supporting atomic backspace.
+ * (preserving Gboard/iOS IME, paste, cursor, and selection) while drawing rounded bordered
+ * neutral-grey pill `<View>`s aligned to `onTextLayout` lines and Android's `getExtendedPaddingTop`.
  */
 export const AttachlyNativeComposerInput = forwardRef<
   EditingTextInputHandleLike,
@@ -154,17 +235,22 @@ export const AttachlyNativeComposerInput = forwardRef<
     onChangeText,
     onSelectionChange,
     onScroll,
+    onLayout,
+    androidIntrinsicHeight,
     style,
     ...rest
   } = props;
 
   const initialValue = typeof rest.initialValue === "string" ? rest.initialValue : "";
   const multiline = rest.multiline !== false;
-  const allowFontScaling = typeof rest.allowFontScaling === "boolean" ? rest.allowFontScaling : undefined;
+  const allowFontScaling =
+    typeof rest.allowFontScaling === "boolean" ? rest.allowFontScaling : undefined;
 
   const innerRef = useRef<EditingTextInputHandleLike | null>(null);
   const [localText, setLocalText] = useState<string>(initialValue);
   const [scrollOffsetY, setScrollOffsetY] = useState<number>(0);
+  const [inputHeight, setInputHeight] = useState<number>(0);
+  const [measuredLines, setMeasuredLines] = useState<readonly MeasuredTextLine[]>([]);
 
   const syncedExternalText = useSyncExternalStore(
     textSource ? textSource.subscribe : NOOP_SUBSCRIBE,
@@ -185,6 +271,8 @@ export const AttachlyNativeComposerInput = forwardRef<
   onSelectionChangeRef.current = onSelectionChange;
   const onScrollRef = useRef(onScroll);
   onScrollRef.current = onScroll;
+  const onLayoutRef = useRef(onLayout);
+  onLayoutRef.current = onLayout;
 
   useEffect(() => {
     if (!textSource && initialValue !== liveTextRef.current) {
@@ -206,7 +294,11 @@ export const AttachlyNativeComposerInput = forwardRef<
       blur: () => innerRef.current?.blur(),
       isFocused: () => innerRef.current?.isFocused() ?? false,
       getText: () => innerRef.current?.getText() ?? liveTextRef.current,
-      replaceText: (nextText: string, selection?: { start: number; end: number }, options?: unknown) => {
+      replaceText: (
+        nextText: string,
+        selection?: { start: number; end: number },
+        options?: unknown,
+      ) => {
         liveTextRef.current = nextText;
         if (!textSource) setLocalText(nextText);
         if (nextText.length === 0) setScrollOffsetY(0);
@@ -287,20 +379,60 @@ export const AttachlyNativeComposerInput = forwardRef<
     onScrollRef.current?.(event);
   }, []);
 
-  const { wrapperStyle, adjustedInputStyle, mirrorTextStyle, pillFill } = useMemo(() => {
+  const updateInputHeight = useCallback((height: unknown) => {
+    if (typeof height === "number" && Number.isFinite(height) && height > 0) {
+      setInputHeight((prev) => (Math.abs(prev - height) >= 0.5 ? height : prev));
+    }
+  }, []);
+
+  const handleInputLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      updateInputHeight(event?.nativeEvent?.layout?.height);
+      onLayoutRef.current?.(event);
+    },
+    [updateInputHeight],
+  );
+
+  const handleWrapperLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      updateInputHeight(event?.nativeEvent?.layout?.height);
+    },
+    [updateInputHeight],
+  );
+
+  const handleMeasureTextLayout = useCallback(
+    (event: NativeSyntheticEvent<TextLayoutEventData>) => {
+      const raw = event?.nativeEvent?.lines;
+      if (!Array.isArray(raw)) return;
+      const next = normalizeMeasuredLines(raw);
+      setMeasuredLines((prev) => (areMeasuredLinesEqual(prev, next) ? prev : next));
+    },
+    [],
+  );
+
+  const {
+    wrapperStyle,
+    adjustedInputStyle,
+    measureTextStyle,
+    spacerTextStyle,
+    pillBoxStyle,
+    paddingTop,
+    paddingBottom,
+    paddingLeft,
+  } = useMemo(() => {
     const flat = StyleSheet.flatten(style) ?? {};
     const isFullscreen = flat.flex === 1 || flat.height === "100%";
-    // Match iOS TextInput's default multiline `paddingTop: 5` and disable Android theme EditText padding.
+    // Match iOS TextInput's default multiline `paddingTop: 5` and neutralize Android theme EditText padding.
     const defaultTop = Platform.OS === "ios" && multiline ? 5 : 0;
-    const paddingTop = resolvePaddingNumber(flat.paddingTop, flat.paddingVertical, flat.padding, defaultTop);
-    const paddingBottom = resolvePaddingNumber(flat.paddingBottom, flat.paddingVertical, flat.padding, 0);
-    const paddingLeft = resolvePaddingNumber(
+    const pTop = resolvePaddingNumber(flat.paddingTop, flat.paddingVertical, flat.padding, defaultTop);
+    const pBottom = resolvePaddingNumber(flat.paddingBottom, flat.paddingVertical, flat.padding, 0);
+    const pLeft = resolvePaddingNumber(
       flat.paddingLeft ?? flat.paddingStart,
       flat.paddingHorizontal,
       flat.padding,
       0,
     );
-    const paddingRight = resolvePaddingNumber(
+    const pRight = resolvePaddingNumber(
       flat.paddingRight ?? flat.paddingEnd,
       flat.paddingHorizontal,
       flat.padding,
@@ -309,103 +441,306 @@ export const AttachlyNativeComposerInput = forwardRef<
 
     const explicitPadding: TextStyle = {
       backgroundColor: "transparent",
-      paddingTop,
-      paddingBottom,
-      paddingLeft,
-      paddingRight,
+      paddingTop: pTop,
+      paddingBottom: pBottom,
+      paddingLeft: pLeft,
+      paddingRight: pRight,
       ...(Platform.OS === "android"
         ? { textAlignVertical: flat.textAlignVertical ?? "top" }
         : {}),
     };
 
-    const mirror: TextStyle = {
-      width: "100%",
-      paddingTop,
-      paddingBottom,
-      paddingLeft,
-      paddingRight,
+    const typography = extractTypographyStyle(flat);
+    const measure: TextStyle = {
+      ...MEASURE_TEXT_BASE_STYLE,
+      ...typography,
+      paddingTop: 0,
+      paddingBottom: 0,
+      paddingLeft: pLeft,
+      paddingRight: pRight,
       color: INVISIBLE_NATIVE_TEXT_COLOR,
-      ...(flat.fontFamily !== undefined ? { fontFamily: flat.fontFamily } : {}),
-      ...(flat.fontSize !== undefined ? { fontSize: flat.fontSize } : {}),
-      ...(flat.fontWeight !== undefined ? { fontWeight: flat.fontWeight } : {}),
-      ...(flat.fontStyle !== undefined ? { fontStyle: flat.fontStyle } : {}),
-      ...(flat.fontVariant !== undefined ? { fontVariant: flat.fontVariant } : {}),
-      ...(flat.letterSpacing !== undefined ? { letterSpacing: flat.letterSpacing } : {}),
-      ...(flat.lineHeight !== undefined ? { lineHeight: flat.lineHeight } : {}),
-      ...(flat.textAlign !== undefined ? { textAlign: flat.textAlign } : {}),
-      ...(flat.writingDirection !== undefined ? { writingDirection: flat.writingDirection } : {}),
-      ...(flat.includeFontPadding !== undefined
-        ? { includeFontPadding: flat.includeFontPadding }
-        : {}),
+    };
+
+    const spacer: TextStyle = {
+      ...typography,
+      color: INVISIBLE_NATIVE_TEXT_COLOR,
     };
 
     const mode = resolveNativeThemeMode(style, rest.placeholderTextColor);
     return {
       wrapperStyle: isFullscreen ? FULLSCREEN_WRAPPER_STYLE : COMPACT_WRAPPER_STYLE,
       adjustedInputStyle: [style, explicitPadding],
-      mirrorTextStyle: mirror,
-      pillFill: NATIVE_PILL_PALETTE[mode].fill,
+      measureTextStyle: measure,
+      spacerTextStyle: spacer,
+      pillBoxStyle: buildRoundedPillBoxStyle(NATIVE_PILL_PALETTE[mode]),
+      paddingTop: pTop,
+      paddingBottom: pBottom,
+      paddingLeft: pLeft,
     };
   }, [multiline, rest.placeholderTextColor, style]);
 
-  const segments = useMemo(
+  const pillRanges = useMemo(
     () =>
       liveText.length > 0 && pillLookup.size > 0
-        ? segmentTextWithPills(liveText, pillLookup, { activeMention })
+        ? findPillRanges(liveText, pillLookup, { activeMention })
         : [],
     [activeMention, liveText, pillLookup],
   );
-  const hasPills = useMemo(() => segments.some((seg) => seg.kind === "pill"), [segments]);
+  const hasPills = pillRanges.length > 0;
 
-  const pillSpanStyle = useMemo<TextStyle>(
-    () => ({
-      color: INVISIBLE_NATIVE_TEXT_COLOR,
-      backgroundColor: pillFill,
-    }),
-    [pillFill],
-  );
+  useEffect(() => {
+    if (!hasPills && measuredLines.length > 0) {
+      setMeasuredLines([]);
+    }
+  }, [hasPills, measuredLines.length]);
 
-  const mirrorScrollStyle = useMemo<TextStyle | null>(
-    () => (scrollOffsetY !== 0 ? { transform: [{ translateY: -scrollOffsetY }] } : null),
-    [scrollOffsetY],
+  const extendedTopOffset = useMemo(() => {
+    if (Platform.OS !== "android" || measuredLines.length === 0) return 0;
+    const intrinsicMin =
+      typeof androidIntrinsicHeight?.minHeight === "number" &&
+      Number.isFinite(androidIntrinsicHeight.minHeight)
+        ? androidIntrinsicHeight.minHeight
+        : 0;
+    if (intrinsicMin <= 0 || inputHeight <= 0) return 0;
+    const firstLine = measuredLines[0]!;
+    const lastLine = measuredLines[measuredLines.length - 1]!;
+    const contentHeight = lastLine.y + lastLine.height;
+    return computeAndroidExtendedPaddingTop({
+      inputHeight,
+      paddingTop,
+      paddingBottom,
+      intrinsicMin,
+      contentHeight,
+      firstLineHeight: firstLine.height,
+      lineCount: measuredLines.length,
+    });
+  }, [androidIntrinsicHeight?.minHeight, inputHeight, measuredLines, paddingBottom, paddingTop]);
+
+  const pillRows = useMemo(
+    () => (hasPills ? mapPillsToMeasuredLines(liveText, pillRanges, measuredLines) : []),
+    [hasPills, liveText, measuredLines, pillRanges],
   );
 
   // Render OrigType via origJsx so attachlyJsx never re-intercepts the wrapped input.
   const nativeInputElement = origJsx(OrigType, {
     ...rest,
+    ...(androidIntrinsicHeight !== undefined ? { androidIntrinsicHeight } : {}),
     ref: innerRef,
     style: adjustedInputStyle,
     onChangeText: handleChangeText,
     onSelectionChange,
     onScroll: handleScroll,
+    onLayout: handleInputLayout,
   }) as ReactNode;
 
   return (
-    <View style={wrapperStyle}>
+    <View style={wrapperStyle} onLayout={handleWrapperLayout}>
       {hasPills ? (
+        <Text
+          accessible={false}
+          pointerEvents="none"
+          allowFontScaling={allowFontScaling}
+          textBreakStrategy="simple"
+          android_hyphenationFrequency="none"
+          lineBreakStrategyIOS="none"
+          style={measureTextStyle}
+          onTextLayout={handleMeasureTextLayout}
+        >
+          {`${liveText}\u200B`}
+        </Text>
+      ) : null}
+      {pillRows.length > 0 ? (
         <View
           pointerEvents="none"
           accessible={false}
           importantForAccessibility="no-hide-descendants"
-          style={MIRROR_CLIP_STYLE}
+          style={PILL_CLIP_STYLE}
         >
-          <Text
-            accessible={false}
-            allowFontScaling={allowFontScaling}
-            textBreakStrategy="simple"
-            android_hyphenationFrequency="none"
-            lineBreakStrategyIOS="none"
-            style={[mirrorTextStyle, mirrorScrollStyle]}
-          >
-            {segments.map((seg) =>
-              seg.kind === "text"
-                ? seg.text
-                : createElement(Text, { key: `pill-${seg.start}`, style: pillSpanStyle }, seg.rawToken),
-            )}
-          </Text>
+          {pillRows.map((row) => (
+            <View
+              key={`row-${row.lineIndex}`}
+              style={{
+                position: "absolute",
+                left: CLIP_BLEED_X + paddingLeft + row.lineX,
+                top: CLIP_BLEED_Y + paddingTop + extendedTopOffset + row.lineY - scrollOffsetY,
+                height: row.lineHeight,
+                flexDirection: "row",
+                alignItems: "center",
+              }}
+            >
+              {row.segments.map((seg) =>
+                seg.kind === "text" ? (
+                  <Text
+                    key={seg.key}
+                    accessible={false}
+                    allowFontScaling={allowFontScaling}
+                    style={spacerTextStyle}
+                  >
+                    {seg.text}
+                  </Text>
+                ) : (
+                  <View key={seg.key} style={pillBoxStyle}>
+                    <Text
+                      accessible={false}
+                      allowFontScaling={allowFontScaling}
+                      style={spacerTextStyle}
+                    >
+                      {seg.text}
+                    </Text>
+                  </View>
+                ),
+              )}
+            </View>
+          ))}
         </View>
       ) : null}
       {nativeInputElement}
     </View>
   );
 });
+
+/**
+ * Native iOS & Android sent-message text wrapper that preserves native `<Text selectable>`
+ * copy/selection on top while rendering rounded bordered pill `<View>`s behind each `@` mention.
+ */
+export function AttachlyNativeMessageText({
+  OrigType,
+  origJsx,
+  segments,
+  passthroughProps,
+}: NativeMessageTextProps) {
+  const style = passthroughProps.style as StyleProp<TextStyle>;
+  const allowFontScaling =
+    typeof passthroughProps.allowFontScaling === "boolean"
+      ? passthroughProps.allowFontScaling
+      : undefined;
+  const origOnTextLayout = passthroughProps.onTextLayout as
+    | ((event: NativeSyntheticEvent<TextLayoutEventData>) => void)
+    | undefined;
+  const origOnTextLayoutRef = useRef(origOnTextLayout);
+  origOnTextLayoutRef.current = origOnTextLayout;
+
+  const [measuredLines, setMeasuredLines] = useState<readonly MeasuredTextLine[]>([]);
+
+  const handleTextLayout = useCallback((event: NativeSyntheticEvent<TextLayoutEventData>) => {
+    const raw = event?.nativeEvent?.lines;
+    if (Array.isArray(raw)) {
+      const next = normalizeMeasuredLines(raw);
+      setMeasuredLines((prev) => (areMeasuredLinesEqual(prev, next) ? prev : next));
+    }
+    origOnTextLayoutRef.current?.(event);
+  }, []);
+
+  const { displayText, displayPillRanges } = useMemo(() => {
+    let text = "";
+    const ranges: Array<{ start: number; end: number }> = [];
+    for (const seg of segments) {
+      if (seg.kind === "text") {
+        text += seg.text;
+      } else {
+        const start = text.length;
+        text += seg.displayLabel;
+        ranges.push({ start, end: text.length });
+      }
+    }
+    return { displayText: text, displayPillRanges: ranges };
+  }, [segments]);
+
+  const { spacerTextStyle, pillBoxStyle, pillTintStyle, paddingTop, paddingLeft } = useMemo(() => {
+    const flat = StyleSheet.flatten(style) ?? {};
+    const mode = resolveNativeThemeMode(style);
+    const palette = NATIVE_PILL_PALETTE[mode];
+    const typography = extractTypographyStyle(flat);
+    return {
+      spacerTextStyle: {
+        ...typography,
+        color: INVISIBLE_NATIVE_TEXT_COLOR,
+      } satisfies TextStyle,
+      pillBoxStyle: buildRoundedPillBoxStyle(palette),
+      pillTintStyle: { color: palette.text } satisfies TextStyle,
+      paddingTop: resolvePaddingNumber(flat.paddingTop, flat.paddingVertical, flat.padding, 0),
+      paddingLeft: resolvePaddingNumber(
+        flat.paddingLeft ?? flat.paddingStart,
+        flat.paddingHorizontal,
+        flat.padding,
+        0,
+      ),
+    };
+  }, [style]);
+
+  const pillRows = useMemo(
+    () => mapPillsToMeasuredLines(displayText, displayPillRanges, measuredLines),
+    [displayPillRanges, displayText, measuredLines],
+  );
+
+  const tintedChildren = useMemo(
+    () =>
+      segments.map((seg) =>
+        seg.kind === "text"
+          ? seg.text
+          : (origJsx(
+              Text,
+              { style: pillTintStyle, children: seg.displayLabel },
+              `msg-pill-${seg.start}`,
+            ) as ReactNode),
+      ),
+    [origJsx, pillTintStyle, segments],
+  );
+
+  const foregroundElement = origJsx(OrigType, {
+    ...passthroughProps,
+    onTextLayout: handleTextLayout,
+    children: tintedChildren,
+  }) as ReactNode;
+
+  return (
+    <View style={MESSAGE_WRAPPER_STYLE}>
+      {pillRows.length > 0 ? (
+        <View
+          pointerEvents="none"
+          accessible={false}
+          importantForAccessibility="no-hide-descendants"
+          style={PILL_CLIP_STYLE}
+        >
+          {pillRows.map((row) => (
+            <View
+              key={`row-${row.lineIndex}`}
+              style={{
+                position: "absolute",
+                left: CLIP_BLEED_X + paddingLeft + row.lineX,
+                top: CLIP_BLEED_Y + paddingTop + row.lineY,
+                height: row.lineHeight,
+                flexDirection: "row",
+                alignItems: "center",
+              }}
+            >
+              {row.segments.map((seg) =>
+                seg.kind === "text" ? (
+                  <Text
+                    key={seg.key}
+                    accessible={false}
+                    allowFontScaling={allowFontScaling}
+                    style={spacerTextStyle}
+                  >
+                    {seg.text}
+                  </Text>
+                ) : (
+                  <View key={seg.key} style={pillBoxStyle}>
+                    <Text
+                      accessible={false}
+                      allowFontScaling={allowFontScaling}
+                      style={spacerTextStyle}
+                    >
+                      {seg.text}
+                    </Text>
+                  </View>
+                ),
+              )}
+            </View>
+          ))}
+        </View>
+      ) : null}
+      {foregroundElement}
+    </View>
+  );
+}

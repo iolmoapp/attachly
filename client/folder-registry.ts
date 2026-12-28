@@ -1,12 +1,18 @@
+import type { OnChangeAttachmentsFn } from "../shared/composer-fiber";
 import {
+  appendMessageQuoteAttachment,
+  buildMessageQuoteAttachment,
+  nextMessageQuoteNumber,
   parseMessageQuoteText,
   type MessageQuoteSource,
   type WireTextAttachment,
 } from "../shared/mentions";
+import type { QuoteButtonPosition } from "../shared/settings";
 
 const REGISTRY_KEY = Symbol.for("attachly.folderRegistry.v2");
 const FOLDER_STORAGE_KEY = "attachly.attachedFolders.v1";
 const QUOTE_STORAGE_KEY = "attachly.quotedMessages.v1";
+const QUOTE_BUTTON_POS_STORAGE_KEY = "attachly.quoteButtonPosition.v1";
 const MAX_STORED_ENTRIES = 200;
 const AGENT_ATTACHMENT_CACHE_TTL_MS = 15_000;
 const MAX_CACHED_AGENTS = 64;
@@ -44,6 +50,18 @@ interface AgentAttachmentsCacheEntry {
   attemptedKeys: Set<string>;
 }
 
+export interface LiveComposerRegistration {
+  agentId: string;
+  serverId: string;
+  isFocused: boolean;
+  onChangeAttachments: OnChangeAttachmentsFn;
+}
+
+interface LiveComposerEntry extends LiveComposerRegistration {
+  token: symbol;
+  touchedAt: number;
+}
+
 interface AttachlyRegistryState {
   folderPaths: Set<string>;
   quotedMessagesByTitle: Map<string, QuotedMessageMeta>;
@@ -54,6 +72,8 @@ interface AttachlyRegistryState {
   version: number;
   messageAttachmentsByAgent?: Map<string, AgentAttachmentsCacheEntry>;
   messageAttachmentsFetcher?: AgentMessageAttachmentsFetcher | null;
+  quoteButtonPosition?: QuoteButtonPosition;
+  liveComposers?: Map<string, LiveComposerEntry>;
 }
 
 function getPreferredStorage(): WebStorageLike | null {
@@ -141,6 +161,27 @@ function persistQuotes(map: ReadonlyMap<string, QuotedMessageMeta>): void {
   }
 }
 
+function loadPersistedQuoteButtonPosition(): QuoteButtonPosition {
+  const storage = getPreferredStorage();
+  if (!storage) return "below";
+  try {
+    const raw = storage.getItem(QUOTE_BUTTON_POS_STORAGE_KEY);
+    return raw === "above" ? "above" : "below";
+  } catch {
+    return "below";
+  }
+}
+
+function persistQuoteButtonPosition(pos: QuoteButtonPosition): void {
+  const storage = getPreferredStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(QUOTE_BUTTON_POS_STORAGE_KEY, pos);
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
 function getState(): AttachlyRegistryState {
   const g = globalThis as unknown as Record<symbol, AttachlyRegistryState | undefined>;
   let state = g[REGISTRY_KEY];
@@ -153,6 +194,8 @@ function getState(): AttachlyRegistryState {
       iconUri: null,
       listeners: new Set(),
       version: 0,
+      quoteButtonPosition: loadPersistedQuoteButtonPosition(),
+      liveComposers: new Map(),
     };
     g[REGISTRY_KEY] = state;
   }
@@ -258,6 +301,123 @@ export function setAttachlyIconUri(uri: string | null): void {
 
 export function getAttachlyIconUri(): string | null {
   return getState().iconUri;
+}
+
+export function getQuoteButtonPosition(): QuoteButtonPosition {
+  const state = getState();
+  if (state.quoteButtonPosition === "above" || state.quoteButtonPosition === "below") {
+    return state.quoteButtonPosition;
+  }
+  const loaded = loadPersistedQuoteButtonPosition();
+  state.quoteButtonPosition = loaded;
+  return loaded;
+}
+
+export function setQuoteButtonPosition(position: QuoteButtonPosition): void {
+  const normalized: QuoteButtonPosition = position === "above" ? "above" : "below";
+  const state = getState();
+  if (state.quoteButtonPosition === normalized) return;
+  state.quoteButtonPosition = normalized;
+  persistQuoteButtonPosition(normalized);
+  emit();
+}
+
+function getLiveComposers(): Map<string, LiveComposerEntry> {
+  const state = getState();
+  if (!state.liveComposers) {
+    state.liveComposers = new Map();
+  }
+  return state.liveComposers;
+}
+
+export function registerLiveComposer(registration: LiveComposerRegistration): () => void {
+  const key = `${registration.serverId}:${registration.agentId}`;
+  const token = Symbol("attachly.liveComposer");
+  const map = getLiveComposers();
+  map.set(key, {
+    ...registration,
+    token,
+    touchedAt: Date.now(),
+  });
+  return () => {
+    const current = map.get(key);
+    if (current && current.token === token) {
+      map.delete(key);
+    }
+  };
+}
+
+function pickLiveComposerTarget(input: {
+  agentId?: string;
+  serverId?: string;
+}): LiveComposerEntry | null {
+  const map = getLiveComposers();
+  if (map.size === 0) return null;
+
+  if (input.serverId && input.agentId) {
+    const exact = map.get(`${input.serverId}:${input.agentId}`);
+    if (exact) return exact;
+  }
+
+  const all = Array.from(map.values());
+  const pickNewest = (candidates: readonly LiveComposerEntry[]): LiveComposerEntry | null => {
+    let best: LiveComposerEntry | null = null;
+    for (const entry of candidates) {
+      if (!best || entry.touchedAt > best.touchedAt) {
+        best = entry;
+      }
+    }
+    return best;
+  };
+
+  if (input.agentId) {
+    const byAgent = pickNewest(all.filter((entry) => entry.agentId === input.agentId));
+    if (byAgent) return byAgent;
+  }
+
+  if (input.serverId) {
+    const sameServer = all.filter((entry) => entry.serverId === input.serverId);
+    const focusedOnServer = pickNewest(sameServer.filter((entry) => entry.isFocused));
+    if (focusedOnServer) return focusedOnServer;
+    const anyOnServer = pickNewest(sameServer);
+    if (anyOnServer) return anyOnServer;
+  }
+
+  const focusedAny = pickNewest(all.filter((entry) => entry.isFocused));
+  if (focusedAny) return focusedAny;
+  return pickNewest(all);
+}
+
+export function addQuoteToLiveComposer(input: {
+  text: string;
+  source: MessageQuoteSource;
+  agentId?: string;
+  serverId?: string;
+}): boolean {
+  const cleaned = input.text.trim();
+  if (!cleaned) return false;
+  const target = pickLiveComposerTarget({ agentId: input.agentId, serverId: input.serverId });
+  if (!target) return false;
+
+  target.onChangeAttachments((prev) => {
+    const list = Array.isArray(prev) ? prev : [];
+    const attachment = buildMessageQuoteAttachment({
+      text: cleaned,
+      source: input.source,
+      quoteNumber: nextMessageQuoteNumber(list),
+    });
+    if (!attachment) return list;
+    const next = appendMessageQuoteAttachment(list, attachment);
+    if (next !== list) {
+      registerQuotedMessage({
+        title: attachment.attachment.title,
+        source: input.source,
+        preview: cleaned,
+      });
+    }
+    return next;
+  });
+  return true;
 }
 
 function getAgentAttachmentsCache(): Map<string, AgentAttachmentsCacheEntry> {

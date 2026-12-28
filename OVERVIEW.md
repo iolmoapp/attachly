@@ -9,7 +9,7 @@ In the chat composer, typing `@` replaces Paseo's default workspace directory lo
 - Single-line workspace file attachments tag concisely as `@package.json:4`, line ranges as `@controller.tsx:10-20`, and whole files as `@package.json`.
 - Navigate and confirm with `ArrowUp`, `ArrowDown`, `Enter`, `Tab`, or `Escape`, or click an item directly.
 - When multiple attachments share the same filename, Attachly disambiguates labels automatically using parent path segments or `#N` indices.
-- Confirmed `@` tags render as light/dark-adaptive neutral grey inline pills inside both the live composer and sent user message bubbles across desktop, web, iOS, and Android.
+- Confirmed `@` tags render as rounded, bordered, light/dark-adaptive neutral grey inline pills inside both the live composer and sent user message bubbles across desktop, web, iOS, and Android.
 - Inline pills behave atomically and stay intact even when you type directly before an existing `@` pill: a single `Backspace` (desktop, web, and mobile) or `Delete` removes the whole pill, `ArrowLeft` and `ArrowRight` skip cleanly over pills on desktop/web, `Cmd/Ctrl+Z` undoes edits atomically, deleting an attachment automatically removes every inline tag pill referencing it from the composer text (and updates any remaining disambiguated duplicates), and copying or submitting preserves canonical plain-text `@` tokens.
 - Compatible with other plugins that wrap `MessageInput` (such as Vocally) by unwrapping nested plugin prop bags and falling back to sibling composer attachment props.
 - Slash commands starting with `/` continue to work normally without interference.
@@ -23,12 +23,13 @@ On desktop and web, file and folder links rendered inside assistant messages (`f
 
 ## Quoting message text with Add to chat
 
-On desktop and web, highlighting text inside any assistant reply or user message displays a floating **Add to chat** button anchored cleanly above or below the selection without overlapping other selection toolbars.
+Highlighting text inside any assistant reply or user message lets you attach a numbered quote chip (`Quote #1 · …`, labeled **Assistant quote** or **User quote**) and reference it concisely with `@quote-1`, `@quote-2`, and so on without repeating the quoted text in the prompt context:
 
-- Clicking **Add to chat** attaches the selected snippet to the active pane's composer as a numbered quote chip (`Quote #1 · …`, labeled **Assistant quote** or **User quote**), clears the selection, and focuses the composer.
-- Repeating **Add to chat** on already-quoted identical text deduplicates the attachment instead of adding duplicates.
-- Tagging a quote with `@` inserts a concise reference pill (`@quote-1`, `@quote-2`, ...) with a hover tooltip showing the quote preview, pointing clearly to the numbered quote attachment without repeating the quoted text a second time in the model context.
-- Routing targets the visible interactive composer in the same pane directly via the live DOM and React tree, avoiding hidden retained tabs and working immediately across split panes and reloads.
+- **Desktop and web:** Selecting text shows a floating **Add to chat** button that defaults to **below** the selection so mobile browser text-selection menus above highlighted text never overlap it. You can switch placement between **Below selection** (default) and **Above selection** in **Settings → Plugins → Attachly**.
+- **Native iOS and Android:** Selecting text in an assistant message adds **Add to chat** directly inside the native OS text-selection menu (never overlapping the system menu), and user messages include a one-tap **Add to chat** button in the message action row below the bubble.
+- Clicking or tapping **Add to chat** attaches the selected snippet to the active composer, deduplicates identical repeated quotes, clears the selection on desktop/web, and focuses the composer.
+- Tagging a quote with `@` inserts a concise reference pill (`@quote-1`, `@quote-2`, ...) with a hover tooltip showing the quote preview on desktop/web.
+- On desktop and web, routing targets the visible interactive composer in the same pane directly via the live DOM and React tree, avoiding hidden retained tabs and working across split panes and reloads.
 
 ## Attaching folders & preserving chips across reloads, forks, rewinds, and harness changes
 
@@ -41,14 +42,18 @@ Folders in Paseo's native Files tab can be attached directly to the current chat
 
 ## Setup
 
-No accounts, API keys, or external tools are required. Requires Paseo 0.21.5 or later on both daemon and app. Works on macOS, Linux, Windows, web, iOS, and Android: `@` attachment tagging, inline composer and sent-message mention pills, atomic pill backspace, attachment chip recovery, and context-menu folder attachment work across desktop, web, and mobile, while draggable assistant file links, text-selection quoting, and HTML5/OS drag-and-drop apply to desktop and web.
+No accounts, API keys, or external tools are required. Requires Paseo 0.21.5 or later on both daemon and app. Works on macOS, Linux, Windows, web, iOS, and Android: `@` attachment tagging, rounded inline composer and sent-message mention pills, atomic pill backspace, **Add to chat** message quoting, attachment chip recovery, and context-menu folder attachment work across desktop, web, and mobile, while draggable assistant file links and HTML5/OS drag-and-drop apply to desktop and web.
+
+### Settings
+
+- **Add to chat → Floating button placement** (`preferences.quoteButtonPosition`, host-scoped, default `below`): Choose whether the floating **Add to chat** button appears **Below selection** (default, avoids mobile browser selection menus) or **Above selection** on desktop and web.
 
 ## Data, permissions, and limits
 
 Attachly runs locally with zero external runtime dependencies and makes no outbound network requests.
 
-- **Client behavior:** Intercepts composer autocomplete, web and native mobile composer text inputs, sent user message bubbles and text, attachment chips and labels, assistant file-link provider/markdown link components, and Files tab row/context-menu components via `react/jsx-runtime`, and installs a document-level selection listener on desktop and web that resolves the active pane's composer via its DOM input element and React fiber.
-- **Local storage:** Stores recently attached folder paths (up to 200 entries under `attachly.attachedFolders.v1`) and quoted message metadata (title, source, and preview up to 240 characters, up to 200 entries under `attachly.quotedMessages.v1`) in browser `localStorage` (falling back to `sessionStorage`) so folder and quote chips keep their icons and labels across reloads; workspace root paths are read from `client.paseo.workspaces.list()`.
+- **Client behavior:** Intercepts composer autocomplete, web and native mobile composer text inputs, sent user message bubbles, text, and trailing action rows, assistant markdown selection menus on native mobile, attachment chips and labels, assistant file-link provider/markdown link components, and Files tab row/context-menu components via `react/jsx-runtime`, and installs a document-level selection listener on desktop and web that resolves the active pane's composer via its DOM input element and React fiber.
+- **Settings & local storage:** Persists the host-scoped `quoteButtonPosition` preference (`below` or `above`) through Paseo's plugin settings API (`preferences`), and mirrors it alongside recently attached folder paths (up to 200 entries under `attachly.attachedFolders.v1`) and quoted message metadata (title, source, and preview up to 240 characters, up to 200 entries under `attachly.quotedMessages.v1`) in browser `localStorage` (falling back to `sessionStorage`) under `attachly.quoteButtonPosition.v1`; workspace root paths are read from `client.paseo.workspaces.list()`.
 - **Read-only timeline attachment recovery & harness-switch hook:** The `attachly.message_attachments` server RPC and an `agent.open.before` lifecycle hook open `$PASEO_HOME/paseo.db` in read-only mode (via Node's built-in `node:sqlite`) to inspect active `user_message` rows for the requested agent, parse appended `Workspace file:` / `Quoted from ...` blocks from `providerPromptText` (stripping any leading `<chat-history-summary>` handoff prefix) or legacy flattened text, and run read-only `statSync` directory checks on extracted workspace paths so folder chips retain their folder icon. On interactive post-switch session opens (`active_segment_start_seq > 0`), `agent.open.before` appends a bounded `<attachly-switch-attachments>` summary of pre-switch attachments to `appendSystemPrompt` (skipped when a scoped context block such as `<forkly-active-context>` is already present). Attachly never modifies `paseo.db` or any workspace files.
 - **Bundled preview assets:** The server handler reads `paseo-plugin.json`, `package.json`, `OVERVIEW.md`, and `assets/*.png` from the plugin's own directory (using `PASEO_HOME/config.json` to locate the directory when needed) to display the showcase in **Settings → Plugins → Attachly**.
 - **Prompt data:** Only the attachment tags, concise `@quote-N` references, quoted snippets, dragged file/line references, and full folder paths you explicitly add to a message (plus bounded pre-switch attachment references across a harness switch) are sent to the active agent provider.

@@ -6,21 +6,35 @@ import {
 import {
   appendMessageQuoteAttachment,
   buildMessageQuoteAttachment,
+  computeQuotePopoverTop,
   nextMessageQuoteNumber,
   type MessageQuoteSource,
 } from "../shared/mentions";
-import { registerQuotedMessage } from "./folder-registry";
+import {
+  getQuoteButtonPosition,
+  registerQuotedMessage,
+  subscribeFolderRegistry,
+} from "./folder-registry";
 
 interface ComposerTarget {
   inputElement: HTMLElement;
   addQuoteSelection: (input: { text: string; source: MessageQuoteSource }) => void;
 }
 
+interface SelectionAnchorRect {
+  firstLeft: number;
+  firstRight: number;
+  lastLeft: number;
+  lastRight: number;
+  top: number;
+  bottom: number;
+}
+
 interface ActiveQuoteSelection {
   text: string;
   source: MessageQuoteSource;
   container: HTMLElement;
-  anchorRect: { left: number; right: number; top: number; bottom: number };
+  anchorRect: SelectionAnchorRect;
 }
 
 const POPOVER_ID = "attachly-selection-quote-popover";
@@ -212,14 +226,7 @@ function getExternalSelectionPopoverRect(): DOMRect | null {
   return rect;
 }
 
-function rectsOverlap(
-  a: { left: number; right: number; top: number; bottom: number },
-  b: DOMRect,
-): boolean {
-  return a.left < b.right + 4 && a.right + 4 > b.left && a.top < b.bottom + 4 && a.bottom + 4 > b.top;
-}
-
-function measureRangeRect(range: Range): { left: number; right: number; top: number; bottom: number } | null {
+function measureRangeRect(range: Range): SelectionAnchorRect | null {
   const rawRects = Array.from(range.getClientRects()).filter(
     (rect) => rect.width > 0.5 && rect.height > 0.5,
   );
@@ -230,15 +237,22 @@ function measureRangeRect(range: Range): { left: number; right: number; top: num
   let top = Infinity;
   let bottom = -Infinity;
 
-  // Prefer the first line rect horizontally so multi-line selections anchor neatly near the top line.
   const first = valid[0]!;
+  const last = valid[valid.length - 1]!;
   for (const r of valid) {
     if (r.top < top) top = r.top;
     if (r.bottom > bottom) bottom = r.bottom;
   }
 
   if (bottom < 0 || top > window.innerHeight) return null;
-  return { left: first.left, right: first.right, top, bottom };
+  return {
+    firstLeft: first.left,
+    firstRight: first.right,
+    lastLeft: last.left,
+    lastRight: last.right,
+    top,
+    bottom,
+  };
 }
 
 function readActiveQuoteSelection(): ActiveQuoteSelection | null {
@@ -315,6 +329,7 @@ export function installSelectionQuoteController(): () => void {
   let button: HTMLButtonElement | null = null;
   let activeSelection: ActiveQuoteSelection | null = null;
   let isPointerDown = false;
+  let lastCommittedAt = 0;
   let rafId: number | null = null;
   let focusRafId: number | null = null;
   let debounceId: ReturnType<typeof setTimeout> | null = null;
@@ -360,15 +375,10 @@ export function installSelectionQuoteController(): () => void {
     btn.style.opacity = "0";
     btn.innerHTML = `${QUOTE_ACTION_SVG}<span>Add to chat</span>`;
 
-    // Prevent clearing the user's text selection on mousedown before click fires.
-    btn.addEventListener("mousedown", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-    });
-
-    btn.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
+    const commitQuote = () => {
+      const now = Date.now();
+      if (now - lastCommittedAt < 350) return;
+      lastCommittedAt = now;
       const current = activeSelection ?? readActiveQuoteSelection();
       if (!current) {
         hidePopover();
@@ -398,6 +408,34 @@ export function installSelectionQuoteController(): () => void {
         const refreshed = findComposerTargetForNode(current.container);
         if (refreshed) focusComposerInput(refreshed.inputElement);
       });
+    };
+
+    // Prevent clearing the user's text selection on pointer/touch press before action fires.
+    btn.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    btn.addEventListener(
+      "touchstart",
+      (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      },
+      { passive: false },
+    );
+    btn.addEventListener(
+      "touchend",
+      (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        commitQuote();
+      },
+      { passive: false },
+    );
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      commitQuote();
     });
 
     document.body.appendChild(btn);
@@ -421,23 +459,26 @@ export function installSelectionQuoteController(): () => void {
 
     const width = btn.offsetWidth || 124;
     const height = btn.offsetHeight || 32;
-    const centerX = (next.anchorRect.left + next.anchorRect.right) / 2;
+    const preferred = getQuoteButtonPosition();
+    const centerX =
+      preferred === "above"
+        ? (next.anchorRect.firstLeft + next.anchorRect.firstRight) / 2
+        : (next.anchorRect.lastLeft + next.anchorRect.lastRight) / 2;
     const left = Math.max(12, Math.min(window.innerWidth - width - 12, centerX - width / 2));
 
-    const aboveTop = next.anchorRect.top - height - 8;
-    const belowTop = Math.min(window.innerHeight - height - 12, next.anchorRect.bottom + 8);
     const externalRect = getExternalSelectionPopoverRect();
-
-    let top = aboveTop >= 12 ? aboveTop : belowTop;
-    if (
-      externalRect &&
-      rectsOverlap({ left, right: left + width, top, bottom: top + height }, externalRect)
-    ) {
-      top =
-        top === aboveTop && belowTop + height <= window.innerHeight - 12
-          ? belowTop
-          : Math.max(12, externalRect.top - height - 6);
-    }
+    const top = computeQuotePopoverTop({
+      anchorTop: next.anchorRect.top,
+      anchorBottom: next.anchorRect.bottom,
+      buttonHeight: height,
+      viewportHeight: window.innerHeight,
+      preferred,
+      gap: 10,
+      margin: 12,
+      externalRect,
+      buttonLeft: left,
+      buttonWidth: width,
+    });
 
     btn.style.left = `${Math.round(left)}px`;
     btn.style.top = `${Math.round(top)}px`;
@@ -519,19 +560,25 @@ export function installSelectionQuoteController(): () => void {
   document.addEventListener("pointerdown", handlePointerDown, true);
   document.addEventListener("pointerup", handlePointerUp, true);
   document.addEventListener("mouseup", handlePointerUp, true);
+  document.addEventListener("touchend", handlePointerUp, true);
   document.addEventListener("pointercancel", handlePointerCancel, true);
   document.addEventListener("keydown", handleKeyDown, true);
   document.addEventListener("keyup", handleKeyUp, true);
   document.addEventListener("selectionchange", handleSelectionChange);
   document.addEventListener("scroll", handleScrollOrResize, true);
   window.addEventListener("resize", handleScrollOrResize);
+  const stopRegistry = subscribeFolderRegistry(() => {
+    if (activeSelection) scheduleUpdate(0);
+  });
 
   return () => {
     cancelScheduled();
     cancelFocusRaf();
+    stopRegistry();
     document.removeEventListener("pointerdown", handlePointerDown, true);
     document.removeEventListener("pointerup", handlePointerUp, true);
     document.removeEventListener("mouseup", handlePointerUp, true);
+    document.removeEventListener("touchend", handlePointerUp, true);
     document.removeEventListener("pointercancel", handlePointerCancel, true);
     document.removeEventListener("keydown", handleKeyDown, true);
     document.removeEventListener("keyup", handleKeyUp, true);

@@ -1,12 +1,15 @@
+import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { installAttachlyController } from "./client/controller";
 import {
   rememberWorkspaceRoot,
   setAgentMessageAttachmentsFetcher,
   setAttachlyIconUri,
+  setQuoteButtonPosition,
 } from "./client/folder-registry";
 import { AttachlyShowcaseScreen } from "./client/settings-showcase";
 import { getAgentMessageAttachmentsRpc, getListingAssetsRpc } from "./shared/contracts";
+import { attachlySettings, quoteButtonPositionSchema } from "./shared/settings";
 
 export default function contribute(client: PluginClientContext) {
   let disposed = false;
@@ -25,6 +28,19 @@ export default function contribute(client: PluginClientContext) {
     .then((assets) => {
       if (!disposed && assets.iconUri) {
         setAttachlyIconUri(assets.iconUri);
+      }
+    })
+    .catch(() => undefined);
+
+  // Hydrate persisted host preferences (e.g. Add to chat button position).
+  void client
+    .rpc(settingsRpc(attachlySettings.id).read, {})
+    .then((result) => {
+      if (disposed || result.status !== "ready") return;
+      const rawValues = result.values as Record<string, unknown> | null | undefined;
+      const parsed = quoteButtonPositionSchema.safeParse(rawValues?.quoteButtonPosition);
+      if (parsed.success) {
+        setQuoteButtonPosition(parsed.data);
       }
     })
     .catch(() => undefined);

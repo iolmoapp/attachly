@@ -5,8 +5,10 @@ import {
   getPreSwitchAttachmentContextForOpen,
 } from "./server/message-attachments";
 import { getAgentMessageAttachmentsRpc, getListingAssetsRpc } from "./shared/contracts";
+import { attachlySettings } from "./shared/settings";
 
 export default function contribute(server: PluginServerContext) {
+  server.registerSettings(attachlySettings);
   server.handle(getListingAssetsRpc, getListingAssets);
   server.handle(getAgentMessageAttachmentsRpc, getAgentMessageAttachments);
 

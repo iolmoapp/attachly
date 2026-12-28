@@ -1,10 +1,32 @@
-import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Icon, Markdown, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 import { getListingAssetsRpc } from "../shared/contracts";
-import { setAttachlyIconUri } from "./folder-registry";
+import { attachlySettings, type QuoteButtonPosition } from "../shared/settings";
+import {
+  getQuoteButtonPosition,
+  setAttachlyIconUri,
+  setQuoteButtonPosition,
+} from "./folder-registry";
+
+const QUOTE_POSITION_OPTIONS: readonly {
+  value: QuoteButtonPosition;
+  label: string;
+  detail: string;
+}[] = [
+  {
+    value: "below",
+    label: "Below selection",
+    detail: "Default — stays clear of mobile OS text-selection menus above highlighted text",
+  },
+  {
+    value: "above",
+    label: "Above selection",
+    detail: "Anchors the floating button above the first line of highlighted text",
+  },
+];
 
 const FEATURE_BADGES = [
   { label: "@ Attached Items", detail: "Lists #1 to newest at bottom with :line & @quote-N tags" },
@@ -17,7 +39,9 @@ const FEATURE_BADGES = [
 
 export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
   const fetchAssets = useRpc(getListingAssetsRpc);
+  const settings = useSettings(attachlySettings);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [optimisticPos, setOptimisticPos] = useState<QuoteButtonPosition | null>(null);
 
   const query = useQuery({
     queryKey: ["attachly", "listing-assets"],
@@ -30,6 +54,25 @@ export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
       setAttachlyIconUri(query.data.iconUri);
     }
   }, [query.data?.iconUri]);
+
+  const savedPosition: QuoteButtonPosition =
+    settings.status === "ready" ? settings.values.quoteButtonPosition : getQuoteButtonPosition();
+  const activePosition: QuoteButtonPosition = optimisticPos ?? savedPosition;
+
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setQuoteButtonPosition(settings.values.quoteButtonPosition);
+      setOptimisticPos(null);
+    }
+  }, [settings.status, settings.status === "ready" ? settings.values.quoteButtonPosition : null]);
+
+  const handleSelectQuotePosition = (next: QuoteButtonPosition) => {
+    setOptimisticPos(next);
+    setQuoteButtonPosition(next);
+    if (settings.status === "ready") {
+      void settings.save({ ...settings.values, quoteButtonPosition: next }, settings.revision);
+    }
+  };
 
   const colors = theme.colors;
   const styles = useMemo(
@@ -140,13 +183,68 @@ export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
       overviewPad: {
         padding: layout.compact ? 14 : 18,
       },
+      settingBody: {
+        padding: layout.compact ? 14 : 16,
+        gap: 12,
+      },
+      settingHeader: {
+        gap: 4,
+      },
+      settingTitle: {
+        fontSize: theme.fontSize?.base ?? 14,
+        fontWeight: "600" as const,
+        color: colors.foreground,
+      },
+      settingDescription: {
+        fontSize: theme.fontSize?.sm ?? 12.5,
+        lineHeight: 18,
+        color: colors.foregroundMuted,
+      },
+      choiceRow: {
+        flexDirection: layout.compact ? ("column" as const) : ("row" as const),
+        gap: 8,
+      },
+      choiceCard: {
+        flex: 1,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface2,
+        gap: 3,
+      },
+      choiceCardActive: {
+        borderColor: colors.accent,
+        backgroundColor: colors.surface1,
+      },
+      choiceTitleRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 6,
+      },
+      choiceLabel: {
+        fontSize: 13,
+        fontWeight: "600" as const,
+        color: colors.foreground,
+      },
+      choiceDetail: {
+        fontSize: 11.5,
+        lineHeight: 16,
+        color: colors.foregroundMuted,
+      },
+      saveError: {
+        fontSize: 12,
+        color: colors.statusDanger,
+      },
       loadingBox: {
         paddingVertical: 28,
         alignItems: "center" as const,
         justifyContent: "center" as const,
       },
     }),
-    [colors, layout.compact],
+    [colors, layout.compact, theme.fontSize],
   );
 
   if (query.isLoading) {
@@ -169,6 +267,48 @@ export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
 
   return (
     <View style={styles.container}>
+      <SettingsSection title="Add to chat">
+        <SettingsCard>
+          <View style={styles.settingBody}>
+            <View style={styles.settingHeader}>
+              <Text style={styles.settingTitle}>Floating button placement</Text>
+              <Text style={styles.settingDescription}>
+                Choose where the floating Add to chat button appears when you highlight message text
+                on desktop and web. On native iOS and Android, Add to chat appears inside the OS
+                selection menu on assistant replies and the message actions row on user messages.
+              </Text>
+            </View>
+            <View style={styles.choiceRow}>
+              {QUOTE_POSITION_OPTIONS.map((opt) => {
+                const selected = activePosition === opt.value;
+                return (
+                  <Pressable
+                    key={opt.value}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    onPress={() => handleSelectQuotePosition(opt.value)}
+                    style={({ pressed }) => [
+                      styles.choiceCard,
+                      selected ? styles.choiceCardActive : null,
+                      { opacity: pressed ? 0.8 : 1 },
+                    ]}
+                  >
+                    <View style={styles.choiceTitleRow}>
+                      <Text style={styles.choiceLabel}>{opt.label}</Text>
+                      {selected ? <Icon name="Check" size={14} color={colors.accent} /> : null}
+                    </View>
+                    <Text style={styles.choiceDetail}>{opt.detail}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {settings.saveError ? (
+              <Text style={styles.saveError}>{settings.saveError}</Text>
+            ) : null}
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
       {activeSlide ? (
         <SettingsSection title="Preview">
           <View style={styles.mediaCard}>

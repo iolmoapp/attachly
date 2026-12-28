@@ -13,10 +13,12 @@ import {
   buildPaseoTabAttachment,
   buildPathReferenceAttachment,
   buildSentMessagePillLookup,
+  computeAndroidExtendedPaddingTop,
   computeNativePillBackspaceEdit,
   computePillArrowTarget,
   computePillBackspaceDeletion,
   computePillForwardDelete,
+  computeQuotePopoverTop,
   detectThemeModeFromForeground,
   diffAttachmentMentions,
   extractPromptTextAttachments,
@@ -25,6 +27,7 @@ import {
   findPillRanges,
   hasActiveSlashCommand,
   isMacAppBundlePath,
+  mapPillsToMeasuredLines,
   nextMessageQuoteNumber,
   parseColorRgb,
   parseMessageQuoteText,
@@ -796,4 +799,181 @@ test("parseColorRgb and detectThemeModeFromForeground detect dark/light mobile t
   assert.equal(detectThemeModeFromForeground("#111111"), "light");
   assert.equal(detectThemeModeFromForeground("#4c4f69"), "light");
   assert.equal(detectThemeModeFromForeground(undefined), null);
+});
+
+test("computeAndroidExtendedPaddingTop matches PasteInputEditText centering and bottom-anchoring", () => {
+  // Single line inside 30dp minimum height: centers vertically -> (30 - 19.2) / 2 = 5.4.
+  assert.ok(
+    Math.abs(
+      computeAndroidExtendedPaddingTop({
+        inputHeight: 30,
+        paddingTop: 0,
+        paddingBottom: 0,
+        intrinsicMin: 30,
+        contentHeight: 19.2,
+        firstLineHeight: 19.2,
+        lineCount: 1,
+      }) - 5.4,
+    ) < 0.01,
+  );
+
+  // Single line inside stale tall 50dp bounds: centers inside 30dp + bottom-anchors by (50 - 30) = 25.4.
+  assert.ok(
+    Math.abs(
+      computeAndroidExtendedPaddingTop({
+        inputHeight: 50,
+        paddingTop: 0,
+        paddingBottom: 0,
+        intrinsicMin: 30,
+        contentHeight: 19.2,
+        firstLineHeight: 19.2,
+        lineCount: 1,
+      }) - 25.4,
+    ) < 0.01,
+  );
+
+  // Multi-line content taller than intrinsicMin filling viewport: zero extra offset.
+  assert.equal(
+    computeAndroidExtendedPaddingTop({
+      inputHeight: 77,
+      paddingTop: 0,
+      paddingBottom: 0,
+      intrinsicMin: 30,
+      contentHeight: 77,
+      firstLineHeight: 19.2,
+      lineCount: 4,
+    }),
+    0,
+  );
+
+  // Fullscreen mode (intrinsicMin = 0): zero extra offset.
+  assert.equal(
+    computeAndroidExtendedPaddingTop({
+      inputHeight: 300,
+      paddingTop: 0,
+      paddingBottom: 0,
+      intrinsicMin: 0,
+      contentHeight: 19.2,
+      firstLineHeight: 19.2,
+      lineCount: 1,
+    }),
+    0,
+  );
+});
+
+test("mapPillsToMeasuredLines aligns pills across wrapped, blank, multi-pill, zero-width-space, and live-typing lines", () => {
+  // 1. Single line with trailing zero-width space from measurement Text.
+  const singleText = "@quote-1 jehdis";
+  const singleRows = mapPillsToMeasuredLines(
+    singleText,
+    [{ start: 0, end: 8 }],
+    [{ text: "@quote-1 jehdis\u200B", x: 0, y: 0, width: 120, height: 20 }],
+  );
+  assert.equal(singleRows.length, 1);
+  assert.deepEqual(singleRows[0]?.segments, [{ kind: "pill", text: "@quote-1", key: "l0-p0" }]);
+
+  // 2. Wrapped Android lines where StaticLayout strips `\n` and soft-wrap spaces, plus blank line & two pills on one line.
+  const multiText = "First line\n\nCheck @a.ts and @b.ts here\nwrapped @c.ts";
+  const aStart = multiText.indexOf("@a.ts");
+  const bStart = multiText.indexOf("@b.ts");
+  const cStart = multiText.indexOf("@c.ts");
+  const multiRows = mapPillsToMeasuredLines(
+    multiText,
+    [
+      { start: aStart, end: aStart + 5 },
+      { start: bStart, end: bStart + 5 },
+      { start: cStart, end: cStart + 5 },
+    ],
+    [
+      { text: "First line", x: 0, y: 0, width: 80, height: 20 },
+      { text: "", x: 0, y: 20, width: 0, height: 20 },
+      { text: "Check @a.ts and @b.ts", x: 0, y: 40, width: 180, height: 20 },
+      { text: "here", x: 0, y: 60, width: 40, height: 20 },
+      { text: "wrapped @c.ts\u200B", x: 0, y: 80, width: 110, height: 20 },
+    ],
+  );
+  assert.equal(multiRows.length, 2);
+  assert.equal(multiRows[0]?.lineY, 40);
+  assert.deepEqual(
+    multiRows[0]?.segments.map((s) => [s.kind, s.text]),
+    [
+      ["text", "Check "],
+      ["pill", "@a.ts"],
+      ["text", " and "],
+      ["pill", "@b.ts"],
+    ],
+  );
+  assert.equal(multiRows[1]?.lineY, 80);
+  assert.deepEqual(
+    multiRows[1]?.segments.map((s) => [s.kind, s.text]),
+    [
+      ["text", "wrapped "],
+      ["pill", "@c.ts"],
+    ],
+  );
+
+  // 3. Resilient while typing new characters after a pill before the next onTextLayout fires.
+  const typingRows = mapPillsToMeasuredLines(
+    "@quote-1 jehdis!",
+    [{ start: 0, end: 8 }],
+    [{ text: "@quote-1 jehdis", x: 0, y: 0, width: 120, height: 20 }],
+  );
+  assert.equal(typingRows.length, 1);
+  assert.deepEqual(
+    typingRows[0]?.segments.map((s) => [s.kind, s.text]),
+    [["pill", "@quote-1"]],
+  );
+});
+
+test("computeQuotePopoverTop defaults below selection, honors above setting, clamps to viewport, and avoids external toolbars", () => {
+  // Below preferred: places below selection bottom + gap.
+  assert.equal(
+    computeQuotePopoverTop({
+      anchorTop: 200,
+      anchorBottom: 224,
+      buttonHeight: 32,
+      viewportHeight: 800,
+      preferred: "below",
+    }),
+    234,
+  );
+
+  // Above preferred: places above selection top - buttonHeight - gap.
+  assert.equal(
+    computeQuotePopoverTop({
+      anchorTop: 200,
+      anchorBottom: 224,
+      buttonHeight: 32,
+      viewportHeight: 800,
+      preferred: "above",
+    }),
+    158,
+  );
+
+  // Below preferred near bottom edge falls back above selection.
+  assert.equal(
+    computeQuotePopoverTop({
+      anchorTop: 740,
+      anchorBottom: 768,
+      buttonHeight: 32,
+      viewportHeight: 800,
+      preferred: "below",
+    }),
+    698,
+  );
+
+  // Below preferred shifts beneath overlapping external toolbar.
+  assert.equal(
+    computeQuotePopoverTop({
+      anchorTop: 200,
+      anchorBottom: 224,
+      buttonHeight: 32,
+      viewportHeight: 800,
+      preferred: "below",
+      buttonLeft: 100,
+      buttonWidth: 120,
+      externalRect: { left: 90, right: 240, top: 230, bottom: 264 },
+    }),
+    270,
+  );
 });
