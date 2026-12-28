@@ -553,6 +553,21 @@ function isWebPromptTextProps(props: Record<string, unknown>): boolean {
   );
 }
 
+function isPromptTokenPillProps(props: Record<string, unknown>): boolean {
+  const pill = asRecord(props.pill);
+  if (
+    !pill ||
+    pill.kind !== "file" ||
+    typeof pill.label !== "string" ||
+    typeof pill.source !== "string"
+  ) {
+    return false;
+  }
+  const hasIcon = pill.icon !== null && pill.icon !== undefined;
+  const needsAtPrefix = pill.source.startsWith("@") && !pill.label.startsWith("@");
+  return hasIcon || needsAtPrefix;
+}
+
 function isDirectoryTreeRowItemProps(props: Record<string, unknown>): boolean {
   const entry = asRecord(props.entry);
   return Boolean(
@@ -2950,6 +2965,15 @@ export function installAttachlyController(): () => void {
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );
+          }
+
+          if (isPromptTokenPillProps(props)) {
+            const pill = props.pill as Record<string, unknown>;
+            const rawLabel = pill.label as string;
+            const rawSource = pill.source as string;
+            const label =
+              rawSource.startsWith("@") && !rawLabel.startsWith("@") ? `@${rawLabel}` : rawLabel;
+            return orig(type, { ...props, pill: { ...pill, icon: null, label } }, key);
           }
         }
         return orig(type, props, key);

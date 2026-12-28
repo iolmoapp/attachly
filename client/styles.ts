@@ -204,6 +204,11 @@ const ATTACHLY_CSS = `
   pointer-events: none !important;
 }
 
+/* Hide Paseo 0.23+ attachment type icons inside @ pills so only @text renders */
+[data-testid="prompt-token-pill"][data-token-kind="file"] > span[aria-hidden] {
+  display: none !important;
+}
+
 /* Make non-interactive plugin card text (e.g. Cleanly List, Table, Callout, Sources) selectable in chat */
 [data-testid="agent-chat-scroll"] [dir="auto"],
 [data-testid="agent-chat-scroll"] svg text {
