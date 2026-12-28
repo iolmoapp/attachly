@@ -34,6 +34,7 @@ import {
   extractWorkspacePathFromAttachment,
   filterAttachmentMentionItems,
   findActiveAtMention,
+  findPillRanges,
   formatPaseoTabKindLabel,
   formatPaseoTabSubtitle,
   formatQuoteSubtitle,
@@ -155,6 +156,7 @@ interface FolderRowContextValue {
   fullFolderPath: string;
   testID: string | undefined;
   onAddFolderToChat?: () => void;
+  hasNativeDndDraggableRef: { current: boolean };
 }
 
 interface FolderMenuContextValue {
@@ -422,13 +424,132 @@ function isComposerAutocompleteProps(props: Record<string, unknown>): boolean {
   );
 }
 
+const COMPOSER_INPUT_SELECTOR = "[data-composer-input], [data-prompt-editor]";
+const ATTACHLY_WRAPPED_PROMPT_LANGUAGE = Symbol.for("attachly.promptLanguage.v1");
+
+interface PaseoPromptTokenLike {
+  kind: "file" | "command" | "skill";
+  start: number;
+  end: number;
+  label: string;
+  title: string;
+}
+
+interface PaseoCompiledGrammarLike {
+  read(source: string, phase: "editing" | "sent"): readonly PaseoPromptTokenLike[];
+}
+
+function wrapPromptLanguageWithAttachlyPills(
+  basePrompt: unknown,
+  pillLookup: ReadonlyMap<string, PillDescriptor>,
+  options: {
+    getActiveMention?: () => MentionRange | null;
+    fallbackQuotedMentions?: boolean;
+  },
+): unknown {
+  if (!basePrompt || typeof basePrompt !== "object" || pillLookup.size === 0) {
+    return basePrompt;
+  }
+  const rec = basePrompt as Record<symbol, unknown>;
+  if (rec[ATTACHLY_WRAPPED_PROMPT_LANGUAGE]) {
+    return basePrompt;
+  }
+  const grammarSym = Object.getOwnPropertySymbols(basePrompt).find((sym) => {
+    const val = rec[sym];
+    return Boolean(val && typeof val === "object" && typeof (val as PaseoCompiledGrammarLike).read === "function");
+  });
+  if (!grammarSym) {
+    return basePrompt;
+  }
+  const origGrammar = rec[grammarSym] as PaseoCompiledGrammarLike;
+  return {
+    [ATTACHLY_WRAPPED_PROMPT_LANGUAGE]: true,
+    [grammarSym]: {
+      read(source: string, phase: "editing" | "sent"): readonly PaseoPromptTokenLike[] {
+        const baseTokens = origGrammar.read(source, phase);
+        const ranges = findPillRanges(source, pillLookup, {
+          activeMention: phase === "editing" ? options.getActiveMention?.() ?? null : null,
+          fallbackQuotedMentions: options.fallbackQuotedMentions,
+        });
+        if (ranges.length === 0) return baseTokens;
+        const attachlyTokens: PaseoPromptTokenLike[] = ranges.map((range) => ({
+          kind: "file",
+          start: range.start,
+          end: range.end,
+          label: range.displayLabel,
+          title: range.tooltip ?? range.displayLabel,
+        }));
+        const nonOverlappingBase = baseTokens.filter(
+          (bt) => !attachlyTokens.some((at) => at.start < bt.end && bt.start < at.end),
+        );
+        return [...attachlyTokens, ...nonOverlappingBase].sort((a, b) => a.start - b.start);
+      },
+    },
+  };
+}
+
 function isFileExplorerPaneContentProps(props: Record<string, unknown>): boolean {
-  return Boolean(
+  // Paseo <=0.22.x FileExplorerPaneContent
+  if (
     typeof props.serverId === "string" &&
+    typeof props.workspaceRoot === "string" &&
+    typeof props.filterStateKey === "string" &&
+    typeof props.renderTreeRow === "function" &&
+    typeof props.renderMatch === "function"
+  ) {
+    return true;
+  }
+  // Paseo >=0.23.0 FileExplorerPane({ workspace, workspaceRoot, onOpenFile, onAddToChat })
+  const ws = asRecord(props.workspace);
+  return Boolean(
+    ws &&
+      typeof ws.serverId === "string" &&
       typeof props.workspaceRoot === "string" &&
-      typeof props.filterStateKey === "string" &&
-      typeof props.renderTreeRow === "function" &&
-      typeof props.renderMatch === "function",
+      (typeof props.onOpenFile === "function" || typeof props.onAddToChat === "function") &&
+      !("onEntryPress" in props) &&
+      !("onOpenWorkspaceFile" in props),
+  );
+}
+
+function isWorkspaceFileDraggableProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  return Boolean(
+    props.disabled === true &&
+      typeof props.serverId === "string" &&
+      "workspaceId" in props &&
+      typeof props.path === "string" &&
+      "children" in props &&
+      !("onEntryPress" in props) &&
+      !("onDrop" in props) &&
+      !("onContextMenu" in props),
+  );
+}
+
+function isWebPromptEditorProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  return Boolean(
+    typeof props.initialText === "string" &&
+      typeof props.resetKey === "string" &&
+      typeof props.documentKey === "string" &&
+      typeof props.onChangeText === "function" &&
+      "prompt" in props &&
+      props.prompt !== null &&
+      typeof props.prompt === "object" &&
+      !("appearance" in props) &&
+      !(props.prompt as Record<symbol, unknown>)[ATTACHLY_WRAPPED_PROMPT_LANGUAGE],
+  );
+}
+
+function isWebPromptTextProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  return Boolean(
+    typeof props.source === "string" &&
+      props.prompt !== null &&
+      typeof props.prompt === "object" &&
+      !("initialText" in props) &&
+      !("appearance" in props) &&
+      !("showsSourceRuns" in props) &&
+      !(props.prompt as Record<symbol, unknown>)[ATTACHLY_WRAPPED_PROMPT_LANGUAGE],
   );
 }
 
@@ -674,13 +795,16 @@ function isMarkdownLinkTooltipContentProps(props: Record<string, unknown>): bool
 }
 
 function readReactFiberFromElement(node: unknown): ReactFiberLike | null {
-  if (!node || typeof node !== "object") return null;
-  const rec = node as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
-      const fiber = rec[key];
-      if (fiber && typeof fiber === "object") return fiber as ReactFiberLike;
+  let cur = node as WebElementLike | null | undefined;
+  for (let depth = 0; cur && typeof cur === "object" && depth < 6; depth += 1) {
+    const rec = cur as unknown as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
+        const fiber = rec[key];
+        if (fiber && typeof fiber === "object") return fiber as ReactFiberLike;
+      }
     }
+    cur = cur.parentElement;
   }
   return null;
 }
@@ -690,7 +814,7 @@ function resolveWorkspaceFromNearestComposer(
 ): { serverId: string; workspaceId: string } | null {
   let cur = startElement as WebElementLike | null | undefined;
   for (let depth = 0; cur && depth < 40; depth += 1) {
-    const input = cur.querySelector?.("[data-composer-input]");
+    const input = cur.querySelector?.(COMPOSER_INPUT_SELECTOR);
     if (input) {
       const resolved = extractComposerFromFiber(readReactFiberFromElement(input));
       if (resolved?.serverId && resolved.workspaceId) {
@@ -1774,16 +1898,80 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     return origJsx(OrigType, rest);
   }
 
+  function AttachlyPromptEditorBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const editorCtx = useContext(AttachlyComposerEditorCtx);
+    const activeMentionRef = useRef<MentionRange | null>(editorCtx?.activeMention ?? null);
+    activeMentionRef.current = editorCtx?.activeMention ?? null;
+
+    const basePrompt = rest.prompt;
+    const pillLookup = editorCtx?.pillLookup;
+    const wrappedPrompt = useMemo(
+      () =>
+        pillLookup && pillLookup.size > 0
+          ? wrapPromptLanguageWithAttachlyPills(basePrompt, pillLookup, {
+              getActiveMention: () => activeMentionRef.current,
+            })
+          : basePrompt,
+      [basePrompt, pillLookup],
+    );
+
+    if (wrappedPrompt === basePrompt) {
+      return renderOrig(OrigType, rest);
+    }
+    return renderOrig(OrigType, { ...rest, prompt: wrappedPrompt });
+  }
+
+  function AttachlyPromptTextBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const msgCtx = useContext(AttachlyUserMessageCtx);
+    const basePrompt = rest.prompt;
+    const pillLookup = msgCtx?.pillLookup;
+    const hasAttachments = msgCtx?.hasAttachments ?? false;
+
+    const wrappedPrompt = useMemo(
+      () =>
+        pillLookup && pillLookup.size > 0
+          ? wrapPromptLanguageWithAttachlyPills(basePrompt, pillLookup, {
+              fallbackQuotedMentions: hasAttachments,
+            })
+          : basePrompt,
+      [basePrompt, hasAttachments, pillLookup],
+    );
+
+    if (wrappedPrompt === basePrompt) {
+      return renderOrig(OrigType, rest);
+    }
+    return renderOrig(OrigType, { ...rest, prompt: wrappedPrompt });
+  }
+
   function AttachlyExplorerBridge(rawProps: Record<string, unknown>) {
     const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
       __attachlyOrigType: unknown;
-      serverId: string;
+      serverId?: string;
+      workspace?: { serverId?: string; workspaceId?: string; id?: string } | null;
       workspaceRoot: string;
       [key: string]: unknown;
     };
+    const ws = asRecord(rest.workspace);
+    const serverId =
+      (typeof rest.serverId === "string" && rest.serverId) ||
+      (typeof ws?.serverId === "string" ? ws.serverId : "");
+    const workspaceId =
+      (typeof ws?.workspaceId === "string" && ws.workspaceId) ||
+      (typeof ws?.id === "string" && ws.id) ||
+      null;
+    const workspaceRoot = rest.workspaceRoot;
+
+    useEffect(() => {
+      if (serverId && workspaceId && workspaceRoot) {
+        rememberWorkspaceRoot(serverId, workspaceId, workspaceRoot);
+      }
+    }, [serverId, workspaceId, workspaceRoot]);
+
     const ctxValue = useMemo<ExplorerContextValue>(
-      () => ({ serverId: rest.serverId, workspaceRoot: rest.workspaceRoot }),
-      [rest.serverId, rest.workspaceRoot],
+      () => ({ serverId, workspaceRoot }),
+      [serverId, workspaceRoot],
     );
     return origJsx(AttachlyExplorerCtx.Provider, {
       value: ctxValue,
@@ -1803,6 +1991,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     };
 
     const explorerCtx = useContext(AttachlyExplorerCtx);
+    const hasNativeDndDraggableRef = useRef<boolean>(false);
     const workspaceRoot =
       explorerCtx?.workspaceRoot ?? getWorkspaceRoot(rest.serverId, rest.workspaceId) ?? "";
 
@@ -1833,6 +2022,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         fullFolderPath,
         testID: rest.testID,
         onAddFolderToChat,
+        hasNativeDndDraggableRef,
       }),
       [fullFolderPath, onAddFolderToChat, rest.serverId, rest.testID, rest.workspaceId],
     );
@@ -1840,6 +2030,21 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     return origJsx(AttachlyFolderRowCtx.Provider, {
       value: folderRowValue,
       children: origJsx(OrigType, rest),
+    });
+  }
+
+  function AttachlyFolderWorkspaceDraggableBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const folderRow = useContext(AttachlyFolderRowCtx);
+    if (!folderRow || !folderRow.workspaceId || !folderRow.fullFolderPath) {
+      return renderOrig(OrigType, rest);
+    }
+    // Paseo >=0.23.0 uses @/dnd WorkspaceFileDraggable with disabled={isDirectory}; enable it for folders.
+    folderRow.hasNativeDndDraggableRef.current = true;
+    return origJsx(OrigType, {
+      ...rest,
+      disabled: false,
+      path: folderRow.fullFolderPath,
     });
   }
 
@@ -1881,11 +2086,24 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       if (!canDrag || !element || !folderRow || !folderRow.workspaceId) {
         return;
       }
-      const { serverId, workspaceId, fullFolderPath } = folderRow;
+      const { serverId, workspaceId, fullFolderPath, hasNativeDndDraggableRef } = folderRow;
+
+      // In Paseo >=0.23.0, child WorkspaceFileDraggable handles pointer drag via @/dnd;
+      // do not set HTML5 element.draggable=true (which would hijack pointer events) — only mark folder path.
+      if (hasNativeDndDraggableRef.current) {
+        const handlePointerDown = () => {
+          registerAttachedFolder(fullFolderPath);
+        };
+        element.addEventListener("pointerdown", handlePointerDown, true);
+        return () => {
+          element.removeEventListener("pointerdown", handlePointerDown, true);
+        };
+      }
+
       element.draggable = true;
       clearDescendantNonDraggable(element);
 
-      // Native useWorkspaceFileDragSource sets draggable=false on the inner entryInfo View for
+      // Paseo <=0.22.x: native useWorkspaceFileDragSource sets draggable=false on the inner entryInfo View for
       // directories; clear it on pointerdown right before the browser starts drag detection.
       const handlePointerDown = () => {
         element.draggable = true;
@@ -2418,8 +2636,11 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyNativePluginPressableBridge,
     AttachlyNativePluginTextBridge,
     AttachlyPopoverBridge,
+    AttachlyPromptEditorBridge,
+    AttachlyPromptTextBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
+    AttachlyFolderWorkspaceDraggableBridge,
     AttachlyFolderDragTrigger,
     AttachlyFolderMenuBridge,
     AttachlyFolderMenuItemBridge,
@@ -2438,6 +2659,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyAnchorBridge,
     AttachlyAutocompleteBinding,
     AttachlyRichComposerInputBridge,
+    AttachlyPromptEditorBridge,
+    AttachlyPromptTextBridge,
     AttachlyComposerObserverBridge,
     AttachlyAssistantMessageBridge,
     AttachlyNativeMarkdownQuoteBridge,
@@ -2450,6 +2673,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyPopoverBridge,
     AttachlyExplorerBridge,
     AttachlyFolderRowBridge,
+    AttachlyFolderWorkspaceDraggableBridge,
     AttachlyFolderDragTrigger,
     AttachlyFolderMenuBridge,
     AttachlyFolderMenuItemBridge,
@@ -2523,6 +2747,22 @@ export function installAttachlyController(): () => void {
           if (isComposerRichTextInputProps(props)) {
             return origJsx(
               wrappers.AttachlyRichComposerInputBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isWebPromptEditorProps(props)) {
+            return origJsx(
+              wrappers.AttachlyPromptEditorBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isWebPromptTextProps(props)) {
+            return origJsx(
+              wrappers.AttachlyPromptTextBridge,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );
@@ -2611,6 +2851,14 @@ export function installAttachlyController(): () => void {
           if (isDirectoryTreeRowItemProps(props)) {
             return origJsx(
               wrappers.AttachlyFolderRowBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isWorkspaceFileDraggableProps(props)) {
+            return origJsx(
+              wrappers.AttachlyFolderWorkspaceDraggableBridge,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );

@@ -17,6 +17,11 @@ import {
   type PathReferenceKind,
 } from "../shared/mentions";
 import {
+  parseWorkspaceFileDragPayload,
+  WORKSPACE_FILE_DRAG_MIME,
+  type WorkspaceFileSelection,
+} from "../shared/paths";
+import {
   getDragTabToAttach,
   markTabAttachedToComposer,
   registerAttachedFolder,
@@ -29,6 +34,7 @@ const GHOST_ID = "attachly-tab-drag-ghost";
 const DROP_ACTIVE_ATTR = "data-attachly-drop-active";
 const TAB_DRAG_ROOT_ATTR = "data-attachly-tab-drag";
 const TAB_OVER_COMPOSER_ATTR = "data-attachly-tab-over-composer";
+const COMPOSER_INPUT_SELECTOR = "[data-composer-input], [data-prompt-editor]";
 const TOPBAR_TAB_SELECTOR =
   '[data-testid^="workspace-tab-"]:not([data-testid^="workspace-tab-modified-"]):not([data-testid^="workspace-tab-tooltip-"]):not([data-testid^="workspace-tab-close-"])';
 const REGULAR_EMPTY_FILE_EXT_RE =
@@ -64,12 +70,16 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function getReactFiber(el: Element | null): ReactFiberLike | null {
-  if (!el) return null;
-  const rec = el as unknown as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
-      const val = rec[key];
-      if (val && typeof val === "object") return val as ReactFiberLike;
+  // Walk up a few ancestors because Paseo 0.23+'s TipTap [data-prompt-editor] is mounted
+  // imperatively inside <EditorContent>'s React wrapper div (which holds __reactFiber$).
+  let cur: Element | null = el;
+  for (let depth = 0; cur && depth < 6; depth += 1, cur = cur.parentElement) {
+    const rec = cur as unknown as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
+        const val = rec[key];
+        if (val && typeof val === "object") return val as ReactFiberLike;
+      }
     }
   }
   return null;
@@ -85,6 +95,7 @@ function isElementVisible(el: HTMLElement): boolean {
 
 function isEditableComposerInput(el: HTMLElement): boolean {
   if (el.getAttribute("data-editable") === "false") return false;
+  if (el.getAttribute("aria-readonly") === "true") return false;
   if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
     return !el.disabled && !el.readOnly;
   }
@@ -92,11 +103,11 @@ function isEditableComposerInput(el: HTMLElement): boolean {
 }
 
 function resolveComposerCardContainer(inputEl: HTMLElement): HTMLElement {
-  // Walk up a few ancestors to find the rounded composer box wrapping the input + attachment tray.
+  // Walk up ancestors to find the rounded composer box wrapping the input + attachment tray.
   let best = inputEl;
   const inputRect = inputEl.getBoundingClientRect();
   let cur = inputEl.parentElement;
-  for (let depth = 0; cur && depth < 7 && cur !== document.body; depth += 1) {
+  for (let depth = 0; cur && depth < 9 && cur !== document.body; depth += 1) {
     const rect = cur.getBoundingClientRect();
     if (
       rect.width >= inputRect.width &&
@@ -114,7 +125,7 @@ function resolveComposerCardContainer(inputEl: HTMLElement): HTMLElement {
 }
 
 function collectVisibleComposerZones(): ActiveComposerZone[] {
-  const inputs = document.querySelectorAll("[data-composer-input]");
+  const inputs = document.querySelectorAll(COMPOSER_INPUT_SELECTOR);
   const zones: ActiveComposerZone[] = [];
   for (let i = 0; i < inputs.length; i += 1) {
     const el = inputs[i];
@@ -177,7 +188,7 @@ function findComposerZoneForOsDrop(
   if (targetEl) {
     let cur: HTMLElement | null = targetEl;
     for (let depth = 0; cur && depth < 24 && cur !== document.body; depth += 1) {
-      const input = cur.querySelector("[data-composer-input]");
+      const input = cur.querySelector(COMPOSER_INPUT_SELECTOR);
       if (input instanceof HTMLElement && isElementVisible(input) && isEditableComposerInput(input)) {
         const composer = extractComposerFromFiber(getReactFiber(input));
         if (composer) {
@@ -312,27 +323,48 @@ function attachPathReferences(
   });
 }
 
+function attachWorkspaceFile(
+  zone: ActiveComposerZone,
+  input: { path: string; selection: WorkspaceFileSelection },
+): void {
+  const cleanPath = input.path.trim();
+  if (!cleanPath) return;
+  const selKey =
+    input.selection.kind === "line_range"
+      ? `${input.selection.startLine}-${input.selection.endLine}`
+      : "whole";
+  zone.composer.onChangeAttachments((prev) => {
+    const list = Array.isArray(prev) ? [...prev] : [];
+    const dup = list.some((entry) => {
+      const rec = asRecord(entry);
+      if (rec?.kind !== "workspace_file" || rec.path !== cleanPath) return false;
+      const prevSel = asRecord(rec.selection);
+      const prevKey =
+        prevSel?.kind === "line_range" &&
+        typeof prevSel.startLine === "number" &&
+        typeof prevSel.endLine === "number"
+          ? `${prevSel.startLine}-${prevSel.endLine}`
+          : "whole";
+      return prevKey === selKey;
+    });
+    if (dup) return list;
+    return [
+      ...list,
+      {
+        kind: "workspace_file",
+        path: cleanPath,
+        selection: input.selection,
+      },
+    ];
+  });
+}
+
 function attachDraggableTabTarget(
   zone: ActiveComposerZone,
   target: ParsedDraggableTabTarget,
 ): void {
   if (target.kind === "file") {
-    zone.composer.onChangeAttachments((prev) => {
-      const list = Array.isArray(prev) ? [...prev] : [];
-      const dup = list.some((entry) => {
-        const rec = asRecord(entry);
-        return rec?.kind === "workspace_file" && rec.path === target.id;
-      });
-      if (dup) return list;
-      return [
-        ...list,
-        {
-          kind: "workspace_file",
-          path: target.id,
-          selection: { kind: "whole_file" },
-        },
-      ];
-    });
+    attachWorkspaceFile(zone, { path: target.id, selection: { kind: "whole_file" } });
     return;
   }
 
@@ -469,7 +501,7 @@ function resolveDraggableTabFromPointerTarget(
   // Never initiate tab drag from inside a composer, chat scroll, menu, or modal.
   if (
     el.closest(
-      '[data-composer-input], [data-testid="agent-chat-scroll"], [role="menu"], [role="dialog"]',
+      `${COMPOSER_INPUT_SELECTOR}, [data-testid="agent-chat-scroll"], [role="menu"], [role="dialog"]`,
     )
   ) {
     return null;
@@ -587,6 +619,14 @@ export function installUniversalDropController(): () => void {
   const syntheticCancels = new WeakSet<Event>();
   let tabDrag: ActiveTabDrag | null = null;
   let ghostEl: HTMLDivElement | null = null;
+  let workspaceLinkDropContainer: HTMLElement | null = null;
+
+  const clearWorkspaceLinkHighlight = () => {
+    if (workspaceLinkDropContainer) {
+      workspaceLinkDropContainer.removeAttribute(DROP_ACTIVE_ATTR);
+      workspaceLinkDropContainer = null;
+    }
+  };
 
   const setRootFlag = (attr: string, enabled: boolean) => {
     if (enabled) {
@@ -650,8 +690,8 @@ export function installUniversalDropController(): () => void {
         syntheticCancels.add(cancelEvent);
         target.dispatchEvent(cancelEvent);
       };
-      // Dispatching on a connected target or document hits @dnd-kit's document listener AND bubbles to window (@/dnd).
-      if (sourceTarget instanceof Node && sourceTarget.isConnected) {
+      // Dispatching on a connected Element or document hits @dnd-kit's document listener AND bubbles to window (@/dnd).
+      if (sourceTarget instanceof Element && sourceTarget.isConnected) {
         dispatchOn(sourceTarget);
       } else {
         dispatchOn(document);
@@ -661,17 +701,46 @@ export function installUniversalDropController(): () => void {
     }
   };
 
+  const handleWorkspaceLinkDragOverCapture = (event: DragEvent) => {
+    const dt = event.dataTransfer;
+    if (!dt) return;
+    const types = Array.from(dt.types ?? []);
+    if (!types.includes(WORKSPACE_FILE_DRAG_MIME)) return;
+    const zone = findComposerZoneForOsDrop(event.target, event.clientX, event.clientY);
+    if (!zone) {
+      clearWorkspaceLinkHighlight();
+      return;
+    }
+    // Paseo 0.23+'s FileDropZone only accepts OS "Files" drags; allow HTML5 workspace-file link drops here.
+    event.preventDefault();
+    dt.dropEffect = "copy";
+    if (workspaceLinkDropContainer !== zone.dropContainer) {
+      clearWorkspaceLinkHighlight();
+      workspaceLinkDropContainer = zone.dropContainer;
+      workspaceLinkDropContainer.setAttribute(DROP_ACTIVE_ATTR, "true");
+    }
+  };
+
   const handleOsDropCapture = (event: DragEvent) => {
+    clearWorkspaceLinkHighlight();
     if (syntheticDrops.has(event)) return;
     const dt = event.dataTransfer;
     if (!dt) return;
 
-    // Leave Paseo's native internal workspace-file drag alone.
     const types = Array.from(dt.types ?? []);
-    if (types.includes("application/x-paseo-workspace-file+json")) return;
-
     const zone = findComposerZoneForOsDrop(event.target, event.clientX, event.clientY);
     if (!zone) return;
+
+    // Handle HTML5 workspace-file payloads (assistant file links & v0.22 folder drags) directly so they work in Paseo 0.23+.
+    if (types.includes(WORKSPACE_FILE_DRAG_MIME)) {
+      const payload = parseWorkspaceFileDragPayload(dt.getData(WORKSPACE_FILE_DRAG_MIME) || "");
+      if (!payload) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      attachWorkspaceFile(zone, { path: payload.path, selection: payload.selection });
+      zone.inputElement.focus();
+      return;
+    }
 
     const files = Array.from(dt.files ?? []);
     const items = Array.from(dt.items ?? []);
@@ -850,6 +919,8 @@ export function installUniversalDropController(): () => void {
     }
   });
 
+  window.addEventListener("dragover", handleWorkspaceLinkDragOverCapture, true);
+  window.addEventListener("dragend", clearWorkspaceLinkHighlight, true);
   window.addEventListener("drop", handleOsDropCapture, true);
   window.addEventListener("pointerdown", handlePointerDownCapture, true);
   window.addEventListener("pointermove", handlePointerMoveCapture, true);
@@ -860,9 +931,12 @@ export function installUniversalDropController(): () => void {
 
   return () => {
     stopRegistry();
+    clearWorkspaceLinkHighlight();
     resetTabDrag();
     ghostEl?.remove();
     ghostEl = null;
+    window.removeEventListener("dragover", handleWorkspaceLinkDragOverCapture, true);
+    window.removeEventListener("dragend", clearWorkspaceLinkHighlight, true);
     window.removeEventListener("drop", handleOsDropCapture, true);
     window.removeEventListener("pointerdown", handlePointerDownCapture, true);
     window.removeEventListener("pointermove", handlePointerMoveCapture, true);

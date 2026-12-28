@@ -314,3 +314,62 @@ export function serializeFolderDragPayload(input: {
     selection: { kind: "whole_file" },
   });
 }
+
+export interface ParsedWorkspaceFileDragPayload {
+  serverId?: string;
+  workspaceId?: string;
+  path: string;
+  selection: WorkspaceFileSelection;
+}
+
+/** Parses Attachly / Paseo v1 HTML5 workspace-file drag JSON (`application/x-paseo-workspace-file+json`). */
+export function parseWorkspaceFileDragPayload(raw: string): ParsedWorkspaceFileDragPayload | null {
+  if (!raw || !raw.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const rec = parsed as Record<string, unknown>;
+  const att =
+    rec.attachment && typeof rec.attachment === "object"
+      ? (rec.attachment as Record<string, unknown>)
+      : null;
+  const rawPath =
+    (typeof att?.path === "string" && att.path.trim()) ||
+    (typeof rec.path === "string" && rec.path.trim()) ||
+    "";
+  if (!rawPath) return null;
+
+  const rawSel =
+    (att?.selection && typeof att.selection === "object"
+      ? (att.selection as Record<string, unknown>)
+      : null) ??
+    (rec.selection && typeof rec.selection === "object"
+      ? (rec.selection as Record<string, unknown>)
+      : null);
+
+  let selection: WorkspaceFileSelection = { kind: "whole_file" };
+  if (
+    rawSel?.kind === "line_range" &&
+    typeof rawSel.startLine === "number" &&
+    Number.isInteger(rawSel.startLine) &&
+    rawSel.startLine > 0 &&
+    typeof rawSel.endLine === "number" &&
+    Number.isInteger(rawSel.endLine) &&
+    rawSel.endLine >= rawSel.startLine
+  ) {
+    selection = { kind: "line_range", startLine: rawSel.startLine, endLine: rawSel.endLine };
+  }
+
+  return {
+    ...(typeof rec.serverId === "string" && rec.serverId ? { serverId: rec.serverId } : {}),
+    ...(typeof rec.workspaceId === "string" && rec.workspaceId
+      ? { workspaceId: rec.workspaceId }
+      : {}),
+    path: rawPath,
+    selection,
+  };
+}

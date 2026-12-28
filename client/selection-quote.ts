@@ -38,6 +38,7 @@ interface ActiveQuoteSelection {
 }
 
 const POPOVER_ID = "attachly-selection-quote-popover";
+const COMPOSER_INPUT_SELECTOR = "[data-composer-input], [data-prompt-editor]";
 
 // Crisp Lucide-style MessageSquarePlus icon for the floating selection action.
 const QUOTE_ACTION_SVG =
@@ -47,11 +48,15 @@ const QUOTE_ACTION_SVG =
   "</svg>";
 
 function getReactFiber(el: Element): ReactFiberLike | null {
-  const rec = el as unknown as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
-      const val = rec[key];
-      if (val && typeof val === "object") return val as ReactFiberLike;
+  // Walk up ancestors so Paseo 0.23+'s TipTap [data-prompt-editor] resolves to <EditorContent>'s fiber.
+  let cur: Element | null = el;
+  for (let depth = 0; cur && depth < 6; depth += 1, cur = cur.parentElement) {
+    const rec = cur as unknown as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")) {
+        const val = rec[key];
+        if (val && typeof val === "object") return val as ReactFiberLike;
+      }
     }
   }
   return null;
@@ -67,7 +72,7 @@ function isInsideIgnoredArea(el: HTMLElement | null): boolean {
   if (!el) return true;
   return Boolean(
     el.closest(
-      '[data-composer-input], input, textarea, [contenteditable="true"], [role="menu"], [data-testid="user-message-trailing-row"], [data-testid="composer-attachment-tray"], .attachly-selection-popover',
+      `${COMPOSER_INPUT_SELECTOR}, input, textarea, [contenteditable="true"], [role="menu"], [data-testid="user-message-trailing-row"], [data-testid="composer-attachment-tray"], .attachly-selection-popover`,
     ),
   );
 }
@@ -117,6 +122,7 @@ function isElementVisible(el: HTMLElement): boolean {
 
 function isEditableComposerInput(el: HTMLElement): boolean {
   if (el.getAttribute("data-editable") === "false") return false;
+  if (el.getAttribute("aria-readonly") === "true") return false;
   if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
     return !el.disabled && !el.readOnly;
   }
@@ -124,7 +130,7 @@ function isEditableComposerInput(el: HTMLElement): boolean {
 }
 
 function collectComposerTargets(root: ParentNode): ComposerTarget[] {
-  const nodes = root.querySelectorAll("[data-composer-input]");
+  const nodes = root.querySelectorAll(COMPOSER_INPUT_SELECTOR);
   const targets: ComposerTarget[] = [];
   for (let i = 0; i < nodes.length; i += 1) {
     const el = nodes[i];

@@ -5,6 +5,7 @@ import {
   buildAbsoluteFolderPath,
   folderDisplayName,
   parseAssistantFileLinkTarget,
+  parseWorkspaceFileDragPayload,
   serializeFolderDragPayload,
   serializeWorkspaceFileDragPayload,
 } from "./paths.ts";
@@ -158,4 +159,35 @@ test("parseAssistantFileLinkTarget resolves tooltip-resolved bare filenames, inl
     path: "/Users/olmo/package.json",
     selection: { kind: "line_range", startLine: 4, endLine: 4 },
   });
+});
+
+test("parseWorkspaceFileDragPayload round-trips whole-file and line-range payloads and rejects invalid JSON", () => {
+  const wholeRaw = serializeFolderDragPayload({
+    serverId: "srv_1",
+    workspaceId: "wks_1",
+    folderPath: "/Users/olmo/repo/.github",
+  });
+  assert.deepEqual(parseWorkspaceFileDragPayload(wholeRaw), {
+    serverId: "srv_1",
+    workspaceId: "wks_1",
+    path: "/Users/olmo/repo/.github",
+    selection: { kind: "whole_file" },
+  });
+
+  const lineRaw = serializeWorkspaceFileDragPayload({
+    serverId: "srv_1",
+    workspaceId: "wks_1",
+    path: "src/index.ts",
+    selection: { kind: "line_range", startLine: 10, endLine: 20 },
+  });
+  assert.deepEqual(parseWorkspaceFileDragPayload(lineRaw), {
+    serverId: "srv_1",
+    workspaceId: "wks_1",
+    path: "src/index.ts",
+    selection: { kind: "line_range", startLine: 10, endLine: 20 },
+  });
+
+  assert.equal(parseWorkspaceFileDragPayload(""), null);
+  assert.equal(parseWorkspaceFileDragPayload("not-json"), null);
+  assert.equal(parseWorkspaceFileDragPayload(JSON.stringify({ version: 1 })), null);
 });
