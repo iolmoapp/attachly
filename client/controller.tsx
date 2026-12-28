@@ -568,6 +568,18 @@ function isPromptTokenPillProps(props: Record<string, unknown>): boolean {
   return hasIcon || needsAtPrefix;
 }
 
+function isMobileAttachmentMenuSheetProps(props: Record<string, unknown>): boolean {
+  return (
+    props.testID === "message-input-attachment-menu" &&
+    typeof props.sheetTitle === "string" &&
+    props.sheetTitle.length > 0
+  );
+}
+
+function isMobilePasteImageMenuItemProps(props: Record<string, unknown>): boolean {
+  return Platform.OS !== "web" && props.testID === "message-input-attachment-menu-item-paste-image";
+}
+
 function isDirectoryTreeRowItemProps(props: Record<string, unknown>): boolean {
   const entry = asRecord(props.entry);
   return Boolean(
@@ -2974,6 +2986,14 @@ export function installAttachlyController(): () => void {
             const label =
               rawSource.startsWith("@") && !rawLabel.startsWith("@") ? `@${rawLabel}` : rawLabel;
             return orig(type, { ...props, pill: { ...pill, icon: null, label } }, key);
+          }
+
+          if (isMobileAttachmentMenuSheetProps(props)) {
+            return orig(type, { ...props, sheetTitle: undefined }, key);
+          }
+
+          if (isMobilePasteImageMenuItemProps(props)) {
+            return null;
           }
         }
         return orig(type, props, key);
