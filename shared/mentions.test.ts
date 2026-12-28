@@ -13,9 +13,11 @@ import {
   buildPaseoTabAttachment,
   buildPathReferenceAttachment,
   buildSentMessagePillLookup,
+  computeNativePillBackspaceEdit,
   computePillArrowTarget,
   computePillBackspaceDeletion,
   computePillForwardDelete,
+  detectThemeModeFromForeground,
   diffAttachmentMentions,
   extractPromptTextAttachments,
   filterAttachmentMentionItems,
@@ -24,6 +26,7 @@ import {
   hasActiveSlashCommand,
   isMacAppBundlePath,
   nextMessageQuoteNumber,
+  parseColorRgb,
   parseMessageQuoteText,
   parsePaseoTabReferenceText,
   parsePathReferenceText,
@@ -699,4 +702,98 @@ test("Paseo topbar and sidebar tabs parse and attach as agent/terminal/browser r
   assert.equal(parsedSuffix[0]!.title, "Agent · Fix build");
   assert.equal(parsedSuffix[1]!.title, "Browser · localhost:3000");
   assert.equal(parsedSuffix[2]!.title, "Safari.app");
+});
+
+test("computeNativePillBackspaceEdit deletes whole pills atomically from mobile text diffs", () => {
+  const img = {
+    kind: "image",
+    metadata: { id: "m1", mimeType: "image/jpeg", fileName: "1000063018.jpg" },
+  };
+  const spaced = {
+    kind: "image",
+    metadata: { id: "m2", mimeType: "image/png", fileName: "My Shot 1.png" },
+  };
+  const items = buildAttachmentMentionItems([img, spaced], new Set());
+  const lookup = buildComposerPillLookup(items);
+
+  // 1. Backspace at end of pill removes the entire pill.
+  const prev1 = "Check @1000063018.jpg happens";
+  const pills1 = findPillRanges(prev1, lookup);
+  assert.deepEqual(
+    computeNativePillBackspaceEdit({
+      prevText: prev1,
+      nextText: "Check @1000063018.jp happens",
+      prevPills: pills1,
+    }),
+    { text: "Check  happens", cursor: 6 },
+  );
+
+  // 2. Backspace immediately after auto-inserted trailing space removes pill + space.
+  const prev2 = "Check @1000063018.jpg ";
+  const pills2 = findPillRanges(prev2, lookup);
+  assert.deepEqual(
+    computeNativePillBackspaceEdit({
+      prevText: prev2,
+      nextText: "Check @1000063018.jpg",
+      prevPills: pills2,
+      justInsertedEnd: prev2.length,
+    }),
+    { text: "Check ", cursor: 6 },
+  );
+
+  // 3. Backspace on trailing space later (without justInsertedEnd) leaves pill intact.
+  assert.equal(
+    computeNativePillBackspaceEdit({
+      prevText: prev2,
+      nextText: "Check @1000063018.jpg",
+      prevPills: pills2,
+      justInsertedEnd: null,
+    }),
+    null,
+  );
+
+  // 4. Backspace inside a quoted pill removes the entire quoted token cleanly.
+  const prev3 = 'Look at @"My Shot 1.png" ok';
+  const pills3 = findPillRanges(prev3, lookup);
+  assert.deepEqual(
+    computeNativePillBackspaceEdit({
+      prevText: prev3,
+      nextText: 'Look at @"My Shot 1.png ok',
+      prevPills: pills3,
+    }),
+    { text: "Look at  ok", cursor: 8 },
+  );
+
+  // 5. Typing, multi-char deletion, or backspacing outside pills returns null.
+  assert.equal(
+    computeNativePillBackspaceEdit({
+      prevText: prev1,
+      nextText: `${prev1}!`,
+      prevPills: pills1,
+    }),
+    null,
+  );
+  assert.equal(
+    computeNativePillBackspaceEdit({
+      prevText: prev1,
+      nextText: "Check @1000063018.jpg happen",
+      prevPills: pills1,
+    }),
+    null,
+  );
+});
+
+test("parseColorRgb and detectThemeModeFromForeground detect dark/light mobile themes accurately", () => {
+  assert.deepEqual(parseColorRgb("#f4f4f5"), [244, 244, 245]);
+  assert.deepEqual(parseColorRgb("#fff"), [255, 255, 255]);
+  assert.deepEqual(parseColorRgb("#18181bff"), [24, 24, 27]);
+  assert.deepEqual(parseColorRgb("rgba(24, 24, 27, 0.9)"), [24, 24, 27]);
+  assert.deepEqual(parseColorRgb("rgb(203 213 225 / 1)"), [203, 213, 225]);
+  assert.equal(parseColorRgb("not-a-color"), null);
+
+  assert.equal(detectThemeModeFromForeground("#f4f4f5"), "dark");
+  assert.equal(detectThemeModeFromForeground("#ffffff"), "dark");
+  assert.equal(detectThemeModeFromForeground("#111111"), "light");
+  assert.equal(detectThemeModeFromForeground("#4c4f69"), "light");
+  assert.equal(detectThemeModeFromForeground(undefined), null);
 });

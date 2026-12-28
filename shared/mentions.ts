@@ -1464,6 +1464,99 @@ export function computePillForwardDelete(input: {
   return null;
 }
 
+/**
+ * Detects a single-character backspace into a pill (or its just-inserted trailing space)
+ * purely from `(prevText, nextText)` so mobile soft keyboards (Gboard/iOS) delete pills atomically.
+ */
+export function computeNativePillBackspaceEdit(input: {
+  prevText: string;
+  nextText: string;
+  prevPills: readonly PillRange[];
+  justInsertedEnd?: number | null;
+}): { text: string; cursor: number } | null {
+  const { prevText, nextText, prevPills, justInsertedEnd } = input;
+  if (prevPills.length === 0 || nextText.length !== prevText.length - 1) {
+    return null;
+  }
+
+  let prefix = 0;
+  const maxPrefix = nextText.length;
+  while (prefix < maxPrefix && prevText.charCodeAt(prefix) === nextText.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+
+  // Require a strict single-character deletion at `prefix` (never intercept replacements/IME commits).
+  if (prevText.slice(prefix + 1) !== nextText.slice(prefix)) {
+    return null;
+  }
+
+  const delIdx = prefix;
+  for (const pill of prevPills) {
+    if (delIdx >= pill.start && delIdx < pill.end) {
+      return {
+        text: prevText.slice(0, pill.start) + prevText.slice(pill.end),
+        cursor: pill.start,
+      };
+    }
+    if (
+      delIdx === pill.end &&
+      prevText[pill.end] === " " &&
+      justInsertedEnd === pill.end + 1
+    ) {
+      return {
+        text: prevText.slice(0, pill.start) + prevText.slice(pill.end + 1),
+        cursor: pill.start,
+      };
+    }
+  }
+  return null;
+}
+
+export function parseColorRgb(color: string): [number, number, number] | null {
+  const trimmed = color.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === "white") return [255, 255, 255];
+  if (trimmed === "black") return [0, 0, 0];
+
+  const rgbMatch = /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)/.exec(
+    trimmed,
+  );
+  if (rgbMatch) {
+    return [
+      Math.round(Number(rgbMatch[1])),
+      Math.round(Number(rgbMatch[2])),
+      Math.round(Number(rgbMatch[3])),
+    ];
+  }
+
+  const hex = trimmed.startsWith("#") ? trimmed.slice(1) : "";
+  if (hex.length === 3 || hex.length === 4) {
+    const r = Number.parseInt(hex[0]! + hex[0]!, 16);
+    const g = Number.parseInt(hex[1]! + hex[1]!, 16);
+    const b = Number.parseInt(hex[2]! + hex[2]!, 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return [r, g, b];
+    }
+  } else if (hex.length === 6 || hex.length === 8) {
+    const r = Number.parseInt(hex.slice(0, 2), 16);
+    const g = Number.parseInt(hex.slice(2, 4), 16);
+    const b = Number.parseInt(hex.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return [r, g, b];
+    }
+  }
+  return null;
+}
+
+/** Infers Paseo's live dark/light theme from a resolved text foreground color. */
+export function detectThemeModeFromForeground(color: unknown): "dark" | "light" | null {
+  if (typeof color !== "string") return null;
+  const rgb = parseColorRgb(color);
+  if (!rgb) return null;
+  const luminance = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+  return luminance >= 128 ? "dark" : "light";
+}
+
 export function computePillArrowTarget(input: {
   cursor: number;
   direction: "left" | "right";
