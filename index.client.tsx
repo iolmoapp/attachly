@@ -5,6 +5,7 @@ import {
   rememberWorkspaceRoot,
   setAgentMessageAttachmentsFetcher,
   setAttachlyIconUri,
+  setDragTabToAttach,
   setQuoteButtonPosition,
 } from "./client/folder-registry";
 import { AttachlyShowcaseScreen } from "./client/settings-showcase";
@@ -32,7 +33,7 @@ export default function contribute(client: PluginClientContext) {
     })
     .catch(() => undefined);
 
-  // Hydrate persisted host preferences (e.g. Add to chat button position).
+  // Hydrate persisted host preferences (Add to chat placement + drag tabs to attach).
   void client
     .rpc(settingsRpc(attachlySettings.id).read, {})
     .then((result) => {
@@ -41,6 +42,9 @@ export default function contribute(client: PluginClientContext) {
       const parsed = quoteButtonPositionSchema.safeParse(rawValues?.quoteButtonPosition);
       if (parsed.success) {
         setQuoteButtonPosition(parsed.data);
+      }
+      if (typeof rawValues?.dragTabToAttach === "boolean") {
+        setDragTabToAttach(rawValues.dragTabToAttach);
       }
     })
     .catch(() => undefined);

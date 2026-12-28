@@ -62,6 +62,7 @@ import {
   addQuoteToLiveComposer,
   getAttachlyIconUri,
   getAttachedFolderPaths,
+  getDragTabToAttach,
   getFolderRegistryVersion,
   getQuotedMessageMeta,
   getWorkspaceRoot,
@@ -73,6 +74,7 @@ import {
   rememberWorkspaceRoot,
   requestAgentMessageAttachments,
   subscribeFolderRegistry,
+  wasTabJustAttachedToComposer,
 } from "./folder-registry";
 import { AttachlyNativeComposerInput, AttachlyNativeMessageText } from "./native-editor";
 import { AttachlyRichComposerInput } from "./rich-editor";
@@ -553,6 +555,37 @@ function isAttachlyLocalPluginTileProps(props: Record<string, unknown>): boolean
     if (key !== "name" && key !== "size" && key !== "icon" && key !== "key") return false;
   }
   return true;
+}
+
+function isWorkspaceTabDragScopeProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  return Boolean(
+    typeof props.allowCrossPane === "boolean" &&
+      Array.isArray(props.uiTabs) &&
+      typeof props.onSplitPane === "function" &&
+      typeof props.onReorderTabsInPane === "function" &&
+      typeof props.onMoveTabToPane === "function",
+  );
+}
+
+function isSplitDropZoneProps(props: Record<string, unknown>): boolean {
+  if (Platform.OS !== "web") return false;
+  // Paseo v0.22.x SplitDropZone({ paneId, active, preview })
+  if (
+    typeof props.paneId === "string" &&
+    typeof props.active === "boolean" &&
+    "preview" in props &&
+    !("children" in props)
+  ) {
+    return true;
+  }
+  // Paseo v0.23+ SplitDropZone inner DropZone({ id: "split-pane-drop:...", testID: "split-drop-zone-..." })
+  return Boolean(
+    typeof props.testID === "string" &&
+      props.testID.startsWith("split-drop-zone-") &&
+      typeof props.onDrop === "function" &&
+      typeof props.accepts === "function",
+  );
 }
 
 function isComposerRichTextInputProps(props: Record<string, unknown>): boolean {
@@ -2249,6 +2282,76 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     return origJsx(OrigType, iconUri ? { ...rest, icon: iconUri } : rest);
   }
 
+  function AttachlyWorkspaceTabDragScopeBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps as {
+      __attachlyOrigType: unknown;
+      allowCrossPane: boolean;
+      onMoveTabToPane: (tabId: string, paneId: string) => void;
+      onReorderTabsInPane: (paneId: string, tabIds: string[]) => void;
+      onSplitPane: (input: unknown) => void;
+      [key: string]: unknown;
+    };
+    const dragTabToAttach = useSyncExternalStore(
+      subscribeFolderRegistry,
+      getDragTabToAttach,
+      getDragTabToAttach,
+    );
+
+    const origOnSplitPane = rest.onSplitPane;
+    const origOnMoveTabToPane = rest.onMoveTabToPane;
+    const origOnReorderTabsInPane = rest.onReorderTabsInPane;
+
+    const guardedOnSplitPane = useCallback(
+      (input: unknown) => {
+        if (getDragTabToAttach()) return;
+        origOnSplitPane(input);
+      },
+      [origOnSplitPane],
+    );
+    const guardedOnMoveTabToPane = useCallback(
+      (tabId: string, paneId: string) => {
+        if (getDragTabToAttach()) return;
+        origOnMoveTabToPane(tabId, paneId);
+      },
+      [origOnMoveTabToPane],
+    );
+    const guardedOnReorderTabsInPane = useCallback(
+      (paneId: string, tabIds: string[]) => {
+        if (getDragTabToAttach() && wasTabJustAttachedToComposer()) return;
+        origOnReorderTabsInPane(paneId, tabIds);
+      },
+      [origOnReorderTabsInPane],
+    );
+
+    if (!dragTabToAttach) {
+      return renderOrig(OrigType, rest);
+    }
+
+    return renderOrig(OrigType, {
+      ...rest,
+      allowCrossPane: false,
+      onSplitPane: guardedOnSplitPane,
+      onMoveTabToPane: guardedOnMoveTabToPane,
+      onReorderTabsInPane: guardedOnReorderTabsInPane,
+    });
+  }
+
+  function AttachlySplitDropZoneBridge(rawProps: Record<string, unknown>) {
+    const { __attachlyOrigType: OrigType, ...rest } = rawProps;
+    const dragTabToAttach = useSyncExternalStore(
+      subscribeFolderRegistry,
+      getDragTabToAttach,
+      getDragTabToAttach,
+    );
+    if (!dragTabToAttach) {
+      return renderOrig(OrigType, rest);
+    }
+    if ("active" in rest && "preview" in rest) {
+      return renderOrig(OrigType, { ...rest, active: false, preview: null });
+    }
+    return renderOrig(OrigType, { ...rest, disabled: true });
+  }
+
   const ownWrappers = new Set<unknown>([
     AttachlyAnchorBridge,
     AttachlyAutocompleteBinding,
@@ -2275,6 +2378,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyMarkdownLinkBridge,
     AttachlyLinkDestinationObserver,
     AttachlyPluginTileBridge,
+    AttachlyWorkspaceTabDragScopeBridge,
+    AttachlySplitDropZoneBridge,
     MutedIcon,
   ]);
 
@@ -2300,6 +2405,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     AttachlyMarkdownLinkBridge,
     AttachlyLinkDestinationObserver,
     AttachlyPluginTileBridge,
+    AttachlyWorkspaceTabDragScopeBridge,
+    AttachlySplitDropZoneBridge,
     ownWrappers,
   };
 }
@@ -2498,6 +2605,22 @@ export function installAttachlyController(): () => void {
           if (isAttachlyLocalPluginTileProps(props)) {
             return origJsx(
               wrappers.AttachlyPluginTileBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isWorkspaceTabDragScopeProps(props)) {
+            return origJsx(
+              wrappers.AttachlyWorkspaceTabDragScopeBridge,
+              { ...props, __attachlyOrigType: type },
+              resolvedKey,
+            );
+          }
+
+          if (isSplitDropZoneProps(props)) {
+            return origJsx(
+              wrappers.AttachlySplitDropZoneBridge,
               { ...props, __attachlyOrigType: type },
               resolvedKey,
             );

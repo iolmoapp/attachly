@@ -1,13 +1,21 @@
 import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
-import { Icon, Markdown, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
+import {
+  Icon,
+  Markdown,
+  SettingsCard,
+  SettingsSection,
+  SettingsSwitch,
+} from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 import { getListingAssetsRpc } from "../shared/contracts";
 import { attachlySettings, type QuoteButtonPosition } from "../shared/settings";
 import {
+  getDragTabToAttach,
   getQuoteButtonPosition,
   setAttachlyIconUri,
+  setDragTabToAttach,
   setQuoteButtonPosition,
 } from "./folder-registry";
 
@@ -31,9 +39,9 @@ const QUOTE_POSITION_OPTIONS: readonly {
 const FEATURE_BADGES = [
   { label: "@ Attached Items", detail: "Lists #1 to newest at bottom with :line & @quote-N tags" },
   { label: "Drag File Links", detail: "Drag assistant file links (including #L4 / #L10-L20) into chat" },
-  { label: "Inline Grey Pills", detail: "Atomic pills that stay intact even when typing before @" },
+  { label: "Inline Grey Pills", detail: "Rounded atomic pills on desktop, web, iOS, and Android" },
   { label: "Concise @quote-N Refs", detail: "Highlight → Add to chat, tag quotes without duplicating text" },
-  { label: "Fork, Rewind & Switch", detail: "Preserves file, folder & quote chips across forks and harnesses" },
+  { label: "Drag Tabs to Attach", detail: "Optional toggle: drop session/terminal tabs as ID references" },
   { label: "Folder Add & Drag", detail: "Right-click or drag folders from Files tab (full path only)" },
 ] as const;
 
@@ -42,6 +50,7 @@ export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(attachlySettings);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [optimisticPos, setOptimisticPos] = useState<QuoteButtonPosition | null>(null);
+  const [optimisticDragTab, setOptimisticDragTab] = useState<boolean | null>(null);
 
   const query = useQuery({
     queryKey: ["attachly", "listing-assets"],
@@ -59,18 +68,48 @@ export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
     settings.status === "ready" ? settings.values.quoteButtonPosition : getQuoteButtonPosition();
   const activePosition: QuoteButtonPosition = optimisticPos ?? savedPosition;
 
+  const savedDragTab: boolean =
+    settings.status === "ready" ? settings.values.dragTabToAttach : getDragTabToAttach();
+  const activeDragTab: boolean = optimisticDragTab ?? savedDragTab;
+
+  const readyQuotePos =
+    settings.status === "ready" ? settings.values.quoteButtonPosition : null;
+  const readyDragTab =
+    settings.status === "ready" ? settings.values.dragTabToAttach : null;
+
   useEffect(() => {
-    if (settings.status === "ready") {
-      setQuoteButtonPosition(settings.values.quoteButtonPosition);
+    if (readyQuotePos !== null) {
+      setQuoteButtonPosition(readyQuotePos);
       setOptimisticPos(null);
     }
-  }, [settings.status, settings.status === "ready" ? settings.values.quoteButtonPosition : null]);
+  }, [readyQuotePos]);
+
+  useEffect(() => {
+    if (readyDragTab !== null) {
+      setDragTabToAttach(readyDragTab);
+      setOptimisticDragTab(null);
+    }
+  }, [readyDragTab]);
 
   const handleSelectQuotePosition = (next: QuoteButtonPosition) => {
     setOptimisticPos(next);
     setQuoteButtonPosition(next);
     if (settings.status === "ready") {
-      void settings.save({ ...settings.values, quoteButtonPosition: next }, settings.revision);
+      void settings.save(
+        { ...settings.values, quoteButtonPosition: next, dragTabToAttach: activeDragTab },
+        settings.revision,
+      );
+    }
+  };
+
+  const handleToggleDragTabToAttach = (next: boolean) => {
+    setOptimisticDragTab(next);
+    setDragTabToAttach(next);
+    if (settings.status === "ready") {
+      void settings.save(
+        { ...settings.values, quoteButtonPosition: activePosition, dragTabToAttach: next },
+        settings.revision,
+      );
     }
   };
 
@@ -306,6 +345,18 @@ export function AttachlyShowcaseScreen({ theme, layout }: PluginSurfaceProps) {
               <Text style={styles.saveError}>{settings.saveError}</Text>
             ) : null}
           </View>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Tab drag">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Drag tabs into chat to attach"
+            hint="Dragging a topbar or sidebar tab onto the chat input inserts its lightweight ID reference (session/agent ID, terminal ID, browser ID, or file path). Disables Paseo's drag-to-split pane drop zone while enabled; manual Split pane (⌘\ / ⇧⌘\) and tab bar reordering still work."
+            value={activeDragTab}
+            onValueChange={handleToggleDragTabToAttach}
+            error={settings.saveError}
+          />
         </SettingsCard>
       </SettingsSection>
 

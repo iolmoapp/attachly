@@ -10,5 +10,6 @@ export const attachlySettings = defineSettings({
   version: 1,
   schema: z.object({
     quoteButtonPosition: quoteButtonPositionSchema.default("below"),
+    dragTabToAttach: z.boolean().default(false),
   }),
 });

@@ -13,6 +13,7 @@ const REGISTRY_KEY = Symbol.for("attachly.folderRegistry.v2");
 const FOLDER_STORAGE_KEY = "attachly.attachedFolders.v1";
 const QUOTE_STORAGE_KEY = "attachly.quotedMessages.v1";
 const QUOTE_BUTTON_POS_STORAGE_KEY = "attachly.quoteButtonPosition.v1";
+const DRAG_TAB_TO_ATTACH_STORAGE_KEY = "attachly.dragTabToAttach.v1";
 const MAX_STORED_ENTRIES = 200;
 const AGENT_ATTACHMENT_CACHE_TTL_MS = 15_000;
 const MAX_CACHED_AGENTS = 64;
@@ -73,6 +74,8 @@ interface AttachlyRegistryState {
   messageAttachmentsByAgent?: Map<string, AgentAttachmentsCacheEntry>;
   messageAttachmentsFetcher?: AgentMessageAttachmentsFetcher | null;
   quoteButtonPosition?: QuoteButtonPosition;
+  dragTabToAttach?: boolean;
+  lastTabAttachAt?: number;
   liveComposers?: Map<string, LiveComposerEntry>;
 }
 
@@ -182,6 +185,26 @@ function persistQuoteButtonPosition(pos: QuoteButtonPosition): void {
   }
 }
 
+function loadPersistedDragTabToAttach(): boolean {
+  const storage = getPreferredStorage();
+  if (!storage) return false;
+  try {
+    return storage.getItem(DRAG_TAB_TO_ATTACH_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function persistDragTabToAttach(enabled: boolean): void {
+  const storage = getPreferredStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(DRAG_TAB_TO_ATTACH_STORAGE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
 function getState(): AttachlyRegistryState {
   const g = globalThis as unknown as Record<symbol, AttachlyRegistryState | undefined>;
   let state = g[REGISTRY_KEY];
@@ -195,6 +218,8 @@ function getState(): AttachlyRegistryState {
       listeners: new Set(),
       version: 0,
       quoteButtonPosition: loadPersistedQuoteButtonPosition(),
+      dragTabToAttach: loadPersistedDragTabToAttach(),
+      lastTabAttachAt: 0,
       liveComposers: new Map(),
     };
     g[REGISTRY_KEY] = state;
@@ -320,6 +345,34 @@ export function setQuoteButtonPosition(position: QuoteButtonPosition): void {
   state.quoteButtonPosition = normalized;
   persistQuoteButtonPosition(normalized);
   emit();
+}
+
+export function getDragTabToAttach(): boolean {
+  const state = getState();
+  if (typeof state.dragTabToAttach === "boolean") {
+    return state.dragTabToAttach;
+  }
+  const loaded = loadPersistedDragTabToAttach();
+  state.dragTabToAttach = loaded;
+  return loaded;
+}
+
+export function setDragTabToAttach(enabled: boolean): void {
+  const normalized = Boolean(enabled);
+  const state = getState();
+  if (state.dragTabToAttach === normalized) return;
+  state.dragTabToAttach = normalized;
+  persistDragTabToAttach(normalized);
+  emit();
+}
+
+export function markTabAttachedToComposer(): void {
+  getState().lastTabAttachAt = Date.now();
+}
+
+export function wasTabJustAttachedToComposer(windowMs = 300): boolean {
+  const ts = getState().lastTabAttachAt ?? 0;
+  return ts > 0 && Date.now() - ts <= windowMs;
 }
 
 function getLiveComposers(): Map<string, LiveComposerEntry> {

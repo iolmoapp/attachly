@@ -39,6 +39,7 @@ import {
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
 } from "./mentions.ts";
+import { attachlySettings } from "./settings.ts";
 
 test("findActiveAtMention detects @ at start and mid-sentence while ignoring emails", () => {
   assert.deepEqual(findActiveAtMention("@", 1), { start: 0, end: 1, query: "" });
@@ -975,5 +976,23 @@ test("computeQuotePopoverTop defaults below selection, honors above setting, cla
       externalRect: { left: 90, right: 240, top: 230, bottom: 264 },
     }),
     270,
+  );
+});
+
+test("attachlySettings schema defaults quoteButtonPosition below and dragTabToAttach false while preserving v1 docs", () => {
+  assert.deepEqual(attachlySettings.schema.parse({}), {
+    quoteButtonPosition: "below",
+    dragTabToAttach: false,
+  });
+  assert.deepEqual(attachlySettings.schema.parse({ quoteButtonPosition: "above" }), {
+    quoteButtonPosition: "above",
+    dragTabToAttach: false,
+  });
+  assert.deepEqual(
+    attachlySettings.schema.parse({ quoteButtonPosition: "below", dragTabToAttach: true }),
+    {
+      quoteButtonPosition: "below",
+      dragTabToAttach: true,
+    },
   );
 });

@@ -16,12 +16,21 @@ import {
   type ParsedDraggableTabTarget,
   type PathReferenceKind,
 } from "../shared/mentions";
-import { registerAttachedFolder } from "./folder-registry";
+import {
+  getDragTabToAttach,
+  markTabAttachedToComposer,
+  registerAttachedFolder,
+  subscribeFolderRegistry,
+} from "./folder-registry";
 
 const MAX_NATIVE_UPLOAD_BYTES = 50 * 1024 * 1024;
 const TAB_DRAG_THRESHOLD_PX = 8;
 const GHOST_ID = "attachly-tab-drag-ghost";
 const DROP_ACTIVE_ATTR = "data-attachly-drop-active";
+const TAB_DRAG_ROOT_ATTR = "data-attachly-tab-drag";
+const TAB_OVER_COMPOSER_ATTR = "data-attachly-tab-over-composer";
+const TOPBAR_TAB_SELECTOR =
+  '[data-testid^="workspace-tab-"]:not([data-testid^="workspace-tab-modified-"]):not([data-testid^="workspace-tab-tooltip-"]):not([data-testid^="workspace-tab-close-"])';
 const REGULAR_EMPTY_FILE_EXT_RE =
   /\.(?:txt|md|markdown|json|jsonl|yaml|yml|toml|ini|cfg|conf|env|js|mjs|cjs|ts|mts|cts|tsx|jsx|py|rb|go|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|sh|zsh|bash|fish|css|scss|less|html|htm|xml|svg|csv|tsv|sql|graphql|gql|log|lock|gitignore|dockerignore|editorconfig)$/i;
 
@@ -35,8 +44,13 @@ interface ActiveComposerZone {
   composer: ResolvedComposerProps;
 }
 
-interface ActiveTabDrag {
+interface ResolvedTabDragStart {
   target: ParsedDraggableTabTarget;
+  sourceKind: "topbar" | "sidebar";
+  sourceBottomY: number;
+}
+
+interface ActiveTabDrag extends ResolvedTabDragStart {
   startX: number;
   startY: number;
   active: boolean;
@@ -423,7 +437,7 @@ function extractTabTargetFromFiber(
 function isIgnoredTabSubControl(target: HTMLElement, tabRoot: HTMLElement | null): boolean {
   if (
     target.closest(
-      '[data-testid^="workspace-terminal-close-"], [data-testid^="workspace-tab-close-"], [data-sidebarly-no-drag="1"], input, textarea, [contenteditable="true"]',
+      '[data-testid^="workspace-"][data-testid*="-close-"], [data-sidebarly-no-drag="1"], input, textarea, [contenteditable="true"]',
     )
   ) {
     return true;
@@ -439,7 +453,9 @@ function isIgnoredTabSubControl(target: HTMLElement, tabRoot: HTMLElement | null
   return false;
 }
 
-function resolveDraggableTabFromPointerTarget(rawTarget: EventTarget | null): ParsedDraggableTabTarget | null {
+function resolveDraggableTabFromPointerTarget(
+  rawTarget: EventTarget | null,
+): ResolvedTabDragStart | null {
   const el =
     rawTarget instanceof HTMLElement
       ? rawTarget
@@ -458,14 +474,18 @@ function resolveDraggableTabFromPointerTarget(rawTarget: EventTarget | null): Pa
   }
 
   // 1. Paseo Topbar Tab
-  const topbarTab = el.closest('[data-testid^="workspace-tab-"]') as HTMLElement | null;
+  const topbarTab = el.closest(TOPBAR_TAB_SELECTOR) as HTMLElement | null;
   if (topbarTab) {
     if (isIgnoredTabSubControl(el, topbarTab)) return null;
     const testId = topbarTab.getAttribute("data-testid") || "";
     const title = extractReadableTitle(topbarTab);
-    const parsed = parseWorkspaceTabTestId(testId, title);
-    if (parsed) return parsed;
-    return extractTabTargetFromFiber(topbarTab, title, false);
+    const parsed = parseWorkspaceTabTestId(testId, title) ?? extractTabTargetFromFiber(topbarTab, title, false);
+    if (!parsed) return null;
+    return {
+      target: parsed,
+      sourceKind: "topbar",
+      sourceBottomY: topbarTab.getBoundingClientRect().bottom,
+    };
   }
 
   // 2. Sidebarly Sidebar Row (handles top-level tabs + nested subagents via fiber, then drag key)
@@ -476,11 +496,16 @@ function resolveDraggableTabFromPointerTarget(rawTarget: EventTarget | null): Pa
     const title = extractReadableTitle(rowButton);
     // Check fiber on the exact clicked row first so nested subagent rows pick the subagent, not parent.
     const fromFiber = extractTabTargetFromFiber(rowButton, title, false);
-    if (fromFiber) return fromFiber;
-    const dragKey = sidebarlyBlock.getAttribute("data-sidebarly-drag-key") || "";
-    const fromKey = parseSidebarlyDragKey(dragKey, title);
-    if (fromKey) return fromKey;
-    return extractTabTargetFromFiber(rowButton, title, true);
+    const target =
+      fromFiber ??
+      parseSidebarlyDragKey(sidebarlyBlock.getAttribute("data-sidebarly-drag-key") || "", title) ??
+      extractTabTargetFromFiber(rowButton, title, true);
+    if (!target) return null;
+    return {
+      target,
+      sourceKind: "sidebar",
+      sourceBottomY: rowButton.getBoundingClientRect().bottom,
+    };
   }
 
   // 3. Native Paseo Sidebar Row (workspace or session/terminal row inside sidebar)
@@ -488,7 +513,13 @@ function resolveDraggableTabFromPointerTarget(rawTarget: EventTarget | null): Pa
   if (nativeWsRow) {
     if (isIgnoredTabSubControl(el, nativeWsRow)) return null;
     const title = extractReadableTitle(nativeWsRow);
-    return extractTabTargetFromFiber(nativeWsRow, title, true);
+    const target = extractTabTargetFromFiber(nativeWsRow, title, true);
+    if (!target) return null;
+    return {
+      target,
+      sourceKind: "sidebar",
+      sourceBottomY: nativeWsRow.getBoundingClientRect().bottom,
+    };
   }
 
   // Fallback for Sidebarly/native rows without drag-key (e.g. when manual drag is disabled or in top status bar)
@@ -499,7 +530,13 @@ function resolveDraggableTabFromPointerTarget(rawTarget: EventTarget | null): Pa
     if (rect.width > 0 && rect.width <= 460 && rect.height > 0 && rect.height <= 64 && rect.left < 460) {
       if (isIgnoredTabSubControl(el, clickedBtn)) return null;
       const title = extractReadableTitle(clickedBtn);
-      return extractTabTargetFromFiber(clickedBtn, title, false);
+      const target = extractTabTargetFromFiber(clickedBtn, title, false);
+      if (!target) return null;
+      return {
+        target,
+        sourceKind: "sidebar",
+        sourceBottomY: rect.bottom,
+      };
     }
   }
 
@@ -545,14 +582,24 @@ export function installUniversalDropController(): () => void {
   }
 
   const syntheticDrops = new WeakSet<Event>();
+  const syntheticCancels = new WeakSet<Event>();
   let tabDrag: ActiveTabDrag | null = null;
   let ghostEl: HTMLDivElement | null = null;
+
+  const setRootFlag = (attr: string, enabled: boolean) => {
+    if (enabled) {
+      document.documentElement.setAttribute(attr, "true");
+    } else {
+      document.documentElement.removeAttribute(attr);
+    }
+  };
 
   const clearHoveredHighlight = () => {
     if (tabDrag?.hoveredZone) {
       tabDrag.hoveredZone.dropContainer.removeAttribute(DROP_ACTIVE_ATTR);
       tabDrag.hoveredZone = null;
     }
+    setRootFlag(TAB_OVER_COMPOSER_ATTR, false);
   };
 
   const hideGhost = () => {
@@ -581,7 +628,22 @@ export function installUniversalDropController(): () => void {
   const resetTabDrag = () => {
     clearHoveredHighlight();
     hideGhost();
+    setRootFlag(TAB_DRAG_ROOT_ATTR, false);
     tabDrag = null;
+  };
+
+  // Cleanly tear down Paseo's active @dnd-kit (v0.22) or @/dnd (v0.23) tab drag without firing split/reorder or Escape.
+  const cancelNativeTabDrag = (pointerId: number) => {
+    try {
+      const cancelEvent =
+        typeof PointerEvent !== "undefined"
+          ? new PointerEvent("pointercancel", { pointerId, bubbles: true, cancelable: true })
+          : new Event("pointercancel", { bubbles: true, cancelable: true });
+      syntheticCancels.add(cancelEvent);
+      window.dispatchEvent(cancelEvent);
+    } catch {
+      // Ignore synthetic PointerEvent construction errors in non-standard environments.
+    }
   };
 
   const handleOsDropCapture = (event: DragEvent) => {
@@ -663,10 +725,11 @@ export function installUniversalDropController(): () => void {
   const handlePointerDownCapture = (event: PointerEvent) => {
     if (event.button !== 0 || event.pointerType === "touch") return;
     resetTabDrag();
-    const target = resolveDraggableTabFromPointerTarget(event.target);
-    if (!target) return;
+    if (!getDragTabToAttach()) return;
+    const resolved = resolveDraggableTabFromPointerTarget(event.target);
+    if (!resolved) return;
     tabDrag = {
-      target,
+      ...resolved,
       startX: event.clientX,
       startY: event.clientY,
       active: false,
@@ -676,11 +739,16 @@ export function installUniversalDropController(): () => void {
 
   const handlePointerMoveCapture = (event: PointerEvent) => {
     if (!tabDrag) return;
+    if (!getDragTabToAttach()) {
+      resetTabDrag();
+      return;
+    }
     if (!tabDrag.active) {
       if (Math.hypot(event.clientX - tabDrag.startX, event.clientY - tabDrag.startY) < TAB_DRAG_THRESHOLD_PX) {
         return;
       }
       tabDrag.active = true;
+      setRootFlag(TAB_DRAG_ROOT_ATTR, true);
     }
 
     const hovered = findComposerZoneAtPoint(event.clientX, event.clientY);
@@ -692,6 +760,7 @@ export function installUniversalDropController(): () => void {
       if (hovered) {
         hovered.dropContainer.setAttribute(DROP_ACTIVE_ATTR, "true");
       }
+      setRootFlag(TAB_OVER_COMPOSER_ATTR, Boolean(hovered));
     }
 
     if (hovered) {
@@ -709,10 +778,31 @@ export function installUniversalDropController(): () => void {
       : null;
     resetTabDrag();
 
-    if (!current.active || !dropZone) return;
-    attachDraggableTabTarget(dropZone, current.target);
-    suppressNextClickOnce();
-    dropZone.inputElement.focus();
+    if (!current.active || !getDragTabToAttach()) return;
+
+    if (dropZone) {
+      attachDraggableTabTarget(dropZone, current.target);
+      markTabAttachedToComposer();
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancelNativeTabDrag(event.pointerId);
+      suppressNextClickOnce();
+      dropZone.inputElement.focus();
+      return;
+    }
+
+    // Released a topbar tab below its tab strip (outside any composer): cancel native drag so split-pane never fires.
+    if (current.sourceKind === "topbar" && event.clientY > current.sourceBottomY + 12) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancelNativeTabDrag(event.pointerId);
+      suppressNextClickOnce();
+    }
+  };
+
+  const handlePointerCancelCapture = (event: Event) => {
+    if (syntheticCancels.has(event)) return;
+    resetTabDrag();
   };
 
   const handleKeyDownCapture = (event: KeyboardEvent) => {
@@ -721,15 +811,22 @@ export function installUniversalDropController(): () => void {
     }
   };
 
+  const stopRegistry = subscribeFolderRegistry(() => {
+    if (!getDragTabToAttach() && tabDrag) {
+      resetTabDrag();
+    }
+  });
+
   window.addEventListener("drop", handleOsDropCapture, true);
   window.addEventListener("pointerdown", handlePointerDownCapture, true);
   window.addEventListener("pointermove", handlePointerMoveCapture, true);
   window.addEventListener("pointerup", handlePointerUpCapture, true);
-  window.addEventListener("pointercancel", resetTabDrag, true);
+  window.addEventListener("pointercancel", handlePointerCancelCapture, true);
   window.addEventListener("keydown", handleKeyDownCapture, true);
   window.addEventListener("blur", resetTabDrag);
 
   return () => {
+    stopRegistry();
     resetTabDrag();
     ghostEl?.remove();
     ghostEl = null;
@@ -737,7 +834,7 @@ export function installUniversalDropController(): () => void {
     window.removeEventListener("pointerdown", handlePointerDownCapture, true);
     window.removeEventListener("pointermove", handlePointerMoveCapture, true);
     window.removeEventListener("pointerup", handlePointerUpCapture, true);
-    window.removeEventListener("pointercancel", resetTabDrag, true);
+    window.removeEventListener("pointercancel", handlePointerCancelCapture, true);
     window.removeEventListener("keydown", handleKeyDownCapture, true);
     window.removeEventListener("blur", resetTabDrag);
   };
