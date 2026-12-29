@@ -1701,7 +1701,7 @@ export function computeNativeHorizontalScale(input: {
 
 /**
  * Maps measured spacer segment rects onto calibrated pill box `{ left, width }` frames with
- * exact symmetric horizontal padding (`overhangX`) and zero text-width bloat.
+ * exact horizontal padding (`overhangX` / optional `overhangRight`) and zero text-width bloat.
  */
 export function computeNativePillBoxFrames(input: {
   segments: readonly LinePillSegment[];
@@ -1709,11 +1709,22 @@ export function computeNativePillBoxFrames(input: {
   totalSpacerWidth: number;
   lineWidth: number;
   overhangX: number;
+  overhangRight?: number;
   clampLeftZero?: boolean;
   maxRight?: number;
 }): PillBoxFrame[] {
-  const { segments, segmentRects, totalSpacerWidth, lineWidth, overhangX, clampLeftZero, maxRight } =
-    input;
+  const {
+    segments,
+    segmentRects,
+    totalSpacerWidth,
+    lineWidth,
+    overhangX,
+    overhangRight,
+    clampLeftZero,
+    maxRight,
+  } = input;
+  const rightOverhang =
+    typeof overhangRight === "number" && Number.isFinite(overhangRight) ? overhangRight : overhangX;
   const scaleX = computeNativeHorizontalScale({
     lineWidth,
     spacerLineWidth: totalSpacerWidth,
@@ -1728,7 +1739,7 @@ export function computeNativePillBoxFrames(input: {
       continue;
     }
     const rawLeft = rect.x * scaleX - overhangX;
-    const rawRight = (rect.x + rect.width) * scaleX + overhangX;
+    const rawRight = (rect.x + rect.width) * scaleX + rightOverhang;
     const left = clampLeftZero ? Math.max(0, rawLeft) : rawLeft;
     const right = hasMaxRight ? Math.min(maxRight, rawRight) : rawRight;
     frames.push({

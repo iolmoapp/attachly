@@ -1445,6 +1445,19 @@ test("computeNativeHorizontalScale and computeNativePillBoxFrames eliminate Andr
   assert.equal(clampedEnd.length, 1);
   assert.equal(clampedEnd[0]!.left, 35);
   assert.equal(clampedEnd[0]!.width, 265);
+
+  // 5. Composer asymmetric right overhang extends right edge without shifting left edge.
+  const asymmetric = computeNativePillBoxFrames({
+    segments: [{ kind: "pill", text: "@1000063121.jpg", key: "l2-p0" }],
+    segmentRects: [{ x: 0, width: 140 }],
+    totalSpacerWidth: 140,
+    lineWidth: 140,
+    overhangX: 5,
+    overhangRight: 6,
+  });
+  assert.equal(asymmetric.length, 1);
+  assert.equal(asymmetric[0]!.left, -5);
+  assert.equal(asymmetric[0]!.width, 151);
 });
 
 test("extractPromptTextAttachments recovers Paseo 0.23 single-newline quotes and multi-block attachments", () => {

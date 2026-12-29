@@ -100,6 +100,7 @@ const MESSAGE_TOP_CLEARANCE = 4;
 const MESSAGE_BOTTOM_CLEARANCE = 4;
 // 1dp border + 4dp horizontal inner padding on each side; stays strictly inside CLIP_BLEED_X.
 const PILL_OVERHANG_X = 5;
+const COMPOSER_PILL_OVERHANG_RIGHT = 6;
 const IS_ANDROID = Platform.OS === "android";
 // Session-scoped Android font-scale calibration shared across composers for the same typography config.
 const ANDROID_FONT_SCALE_CACHE = new Map<string, number>();
@@ -209,6 +210,7 @@ interface NativeMeasuredPillRowProps {
   palette: { fill: string; border: string };
   allowFontScaling?: boolean;
   maxFontSizeMultiplier?: number | null;
+  overhangRight?: number;
   clampLeftZero?: boolean;
   maxRight?: number;
 }
@@ -227,6 +229,7 @@ function NativeMeasuredPillRow({
   palette,
   allowFontScaling,
   maxFontSizeMultiplier,
+  overhangRight,
   clampLeftZero,
   maxRight,
 }: NativeMeasuredPillRowProps) {
@@ -240,17 +243,53 @@ function NativeMeasuredPillRow({
         : row.segments,
     [row.lineIndex, row.segments, row.trailingText],
   );
+  const spacerFontSig =
+    spacerTextStyle &&
+    typeof spacerTextStyle === "object" &&
+    !Array.isArray(spacerTextStyle) &&
+    typeof (spacerTextStyle as TextStyle).fontSize === "number"
+      ? String((spacerTextStyle as TextStyle).fontSize)
+      : "";
   const segSignature = useMemo(
-    () => rulerSegments.map((s) => `${s.kind}:${s.text}`).join("\u001F"),
-    [rulerSegments],
+    () => `${spacerFontSig}\u001E${rulerSegments.map((s) => `${s.kind}:${s.text}`).join("\u001F")}`,
+    [rulerSegments, spacerFontSig],
+  );
+  const pillOnlySignature = useMemo(
+    () => row.segments.map((s) => `${s.kind}:${s.text}`).join("\u001F"),
+    [row.segments],
   );
 
+  // Preserve unchanged prefix rects when only trailing text changes while typing: Android Fabric
+  // does not re-fire `onLayout` on segments whose own `(x, width)` stayed identical.
   const pendingRef = useRef<{
     signature: string;
+    fontSig: string;
+    segments: readonly { key: string; text: string }[];
     rects: Array<MeasuredSegmentRect | undefined>;
-  }>({ signature: segSignature, rects: [] });
+  }>({ signature: segSignature, fontSig: spacerFontSig, segments: rulerSegments, rects: [] });
+
   if (pendingRef.current.signature !== segSignature) {
-    pendingRef.current = { signature: segSignature, rects: [] };
+    const sameFont = pendingRef.current.fontSig === spacerFontSig;
+    const prevSegments = pendingRef.current.segments;
+    const prevRects = pendingRef.current.rects;
+    const carried: Array<MeasuredSegmentRect | undefined> = new Array(rulerSegments.length);
+    if (sameFont) {
+      for (let i = 0; i < rulerSegments.length; i += 1) {
+        const prevSeg = prevSegments[i];
+        const nextSeg = rulerSegments[i]!;
+        if (prevSeg && prevSeg.key === nextSeg.key && prevSeg.text === nextSeg.text && prevRects[i]) {
+          carried[i] = prevRects[i];
+        } else {
+          break;
+        }
+      }
+    }
+    pendingRef.current = {
+      signature: segSignature,
+      fontSig: spacerFontSig,
+      segments: rulerSegments,
+      rects: carried,
+    };
   }
 
   const [measured, setMeasured] = useState<{
@@ -259,18 +298,13 @@ function NativeMeasuredPillRow({
     totalWidth: number;
   } | null>(null);
 
-  const handleSegmentLayout = useCallback(
-    (index: number, event: LayoutChangeEvent) => {
-      const layout = event?.nativeEvent?.layout;
-      if (!layout || !Number.isFinite(layout.x) || !Number.isFinite(layout.width)) return;
-      const store = pendingRef.current;
-      if (store.signature !== segSignature) return;
-      store.rects[index] = { x: layout.x, width: layout.width };
-      if (store.rects.length < rulerSegments.length) return;
+  const commitIfComplete = useCallback(
+    (signature: string, rects: readonly (MeasuredSegmentRect | undefined)[], expectedLen: number) => {
+      if (rects.length < expectedLen) return;
       let totalWidth = 0;
       const complete: MeasuredSegmentRect[] = [];
-      for (let i = 0; i < rulerSegments.length; i += 1) {
-        const item = store.rects[i];
+      for (let i = 0; i < expectedLen; i += 1) {
+        const item = rects[i];
         if (!item) return;
         complete.push(item);
         const end = item.x + item.width;
@@ -279,7 +313,7 @@ function NativeMeasuredPillRow({
       setMeasured((prev) => {
         if (
           prev &&
-          prev.signature === segSignature &&
+          prev.signature === signature &&
           Math.abs(prev.totalWidth - totalWidth) < 0.25 &&
           prev.rects.length === complete.length &&
           prev.rects.every(
@@ -290,24 +324,69 @@ function NativeMeasuredPillRow({
         ) {
           return prev;
         }
-        return { signature: segSignature, rects: complete, totalWidth };
+        return { signature, rects: complete, totalWidth };
       });
     },
-    [rulerSegments.length, segSignature],
+    [],
   );
 
+  // If trailing text was deleted back to an already-measured prefix, commit immediately without
+  // waiting for a non-existent `onLayout` event on the unchanged segments.
+  useEffect(() => {
+    const store = pendingRef.current;
+    if (store.signature === segSignature) {
+      commitIfComplete(segSignature, store.rects, rulerSegments.length);
+    }
+  }, [commitIfComplete, rulerSegments.length, segSignature]);
+
+  const handleSegmentLayout = useCallback(
+    (index: number, event: LayoutChangeEvent) => {
+      const layout = event?.nativeEvent?.layout;
+      if (!layout || !Number.isFinite(layout.x) || !Number.isFinite(layout.width)) return;
+      const store = pendingRef.current;
+      if (store.signature !== segSignature) return;
+      store.rects[index] = { x: layout.x, width: layout.width };
+      commitIfComplete(segSignature, store.rects, rulerSegments.length);
+    },
+    [commitIfComplete, rulerSegments.length, segSignature],
+  );
+
+  const lastStableFramesRef = useRef<{
+    pillSig: string;
+    frames: readonly { key: string; left: number; width: number }[];
+  }>({ pillSig: "", frames: [] });
+
   const frames = useMemo(() => {
-    if (!measured || measured.signature !== segSignature) return [];
-    return computeNativePillBoxFrames({
-      segments: row.segments,
-      segmentRects: measured.rects,
-      totalSpacerWidth: measured.totalWidth,
-      lineWidth: row.lineWidth,
-      overhangX: PILL_OVERHANG_X,
-      clampLeftZero,
-      maxRight,
-    });
-  }, [clampLeftZero, maxRight, measured, row.lineWidth, row.segments, segSignature]);
+    if (measured && measured.signature === segSignature) {
+      const computed = computeNativePillBoxFrames({
+        segments: row.segments,
+        segmentRects: measured.rects,
+        totalSpacerWidth: measured.totalWidth,
+        lineWidth: row.lineWidth,
+        overhangX: PILL_OVERHANG_X,
+        overhangRight,
+        clampLeftZero,
+        maxRight,
+      });
+      lastStableFramesRef.current = { pillSig: pillOnlySignature, frames: computed };
+      return computed;
+    }
+    // Keep the previously measured pill boxes visible for the single frame while newly typed
+    // trailing text finishes measuring so pills never flicker or vanish while typing.
+    if (lastStableFramesRef.current.pillSig === pillOnlySignature) {
+      return lastStableFramesRef.current.frames;
+    }
+    return [];
+  }, [
+    clampLeftZero,
+    maxRight,
+    measured,
+    overhangRight,
+    pillOnlySignature,
+    row.lineWidth,
+    row.segments,
+    segSignature,
+  ]);
 
   return (
     <>
@@ -501,7 +580,6 @@ export const AttachlyNativeComposerInput = forwardRef<
     width: 0,
   });
   const [editContentHeight, setEditContentHeight] = useState<number>(0);
-  const [editContentWidth, setEditContentWidth] = useState<number>(0);
   const [probeLineHeight, setProbeLineHeight] = useState<number>(0);
   const lastStableScaleRef = useRef<number>(1);
   // Tracks pills already rendered on screen so tapping right after a pill still deletes it atomically.
@@ -510,8 +588,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     text: string;
     fontSize: number;
     lines: readonly MeasuredTextLine[];
-    extraBottomPad: number;
-  }>({ text: "", fontSize: 0, lines: [], extraBottomPad: 0 });
+  }>({ text: "", fontSize: 0, lines: [] });
   const measuredLines = measuredSnapshot.lines;
 
   const baseTypographyInfo = useMemo(() => {
@@ -775,12 +852,8 @@ export const AttachlyNativeComposerInput = forwardRef<
   const handleContentSizeChange = useCallback(
     (event: NativeSyntheticEvent<TextInputContentSizeChangeEventData>) => {
       const nextH = event?.nativeEvent?.contentSize?.height;
-      const nextW = event?.nativeEvent?.contentSize?.width;
       if (typeof nextH === "number" && Number.isFinite(nextH) && nextH > 0) {
         setEditContentHeight((prev) => (Math.abs(prev - nextH) >= 0.25 ? nextH : prev));
-      }
-      if (typeof nextW === "number" && Number.isFinite(nextW) && nextW > 0) {
-        setEditContentWidth((prev) => (Math.abs(prev - nextW) >= 0.5 ? nextW : prev));
       }
       onContentSizeChangeRef.current?.(event);
     },
@@ -854,29 +927,20 @@ export const AttachlyNativeComposerInput = forwardRef<
     (event: NativeSyntheticEvent<TextLayoutEventData>) => {
       const raw = event?.nativeEvent?.lines;
       if (!Array.isArray(raw)) return;
-      // Strip the synthetic trailing `\n\u200B` sentinel line used on Android to force StaticLayout,
-      // but preserve its extra `bottom - descent` padding so total height matches EditText 1:1.
-      const hasSentinel = IS_ANDROID && raw.length > 1 && raw[raw.length - 1]?.text === "\u200B";
-      const trimmed = hasSentinel ? raw.slice(0, -1) : raw;
-      const sentinelDesc = hasSentinel ? raw[raw.length - 1]?.descender : undefined;
-      const lastRealDesc = trimmed.length > 0 ? trimmed[trimmed.length - 1]?.descender : undefined;
-      const extraBottomPad =
-        typeof sentinelDesc === "number" &&
-        typeof lastRealDesc === "number" &&
-        Number.isFinite(sentinelDesc) &&
-        Number.isFinite(lastRealDesc)
-          ? Math.max(0, sentinelDesc - lastRealDesc)
-          : 0;
+      // Strip the synthetic trailing `\n\u200B` sentinel line used on Android to force StaticLayout.
+      const trimmed =
+        IS_ANDROID && raw.length > 1 && raw[raw.length - 1]?.text === "\u200B"
+          ? raw.slice(0, -1)
+          : raw;
       const next = normalizeMeasuredLines(trimmed);
       const snapText = displayTextRef.current;
       const snapFont = effectiveFontSizeRef.current;
       setMeasuredSnapshot((prev) =>
         prev.text === snapText &&
         Math.abs(prev.fontSize - snapFont) < 0.01 &&
-        Math.abs(prev.extraBottomPad - extraBottomPad) < 0.25 &&
         areMeasuredLinesEqual(prev.lines, next)
           ? prev
-          : { text: snapText, fontSize: snapFont, lines: next, extraBottomPad },
+          : { text: snapText, fontSize: snapFont, lines: next },
       );
     },
     [],
@@ -928,21 +992,11 @@ export const AttachlyNativeComposerInput = forwardRef<
       ...(effectiveMeasureFontSize !== undefined ? { fontSize: effectiveMeasureFontSize } : {}),
     };
 
-    // Match PasteInputEditText's exact layout width (preferring EditText's own layout width when
-    // available and within normal bounds so wrapping matches to the sub-pixel).
-    const resolvedWidth =
-      IS_ANDROID &&
-      editContentWidth > 0 &&
-      inputBox.width > 0 &&
-      Math.abs(editContentWidth - inputBox.width) <= 24
-        ? Math.min(inputBox.width, editContentWidth)
-        : inputBox.width;
-
     const measure: TextStyle = {
       ...MEASURE_TEXT_BASE_STYLE,
       ...calibratedTypography,
-      ...(resolvedWidth > 0
-        ? { left: inputBox.x, width: resolvedWidth, right: undefined }
+      ...(inputBox.width > 0
+        ? { left: inputBox.x, width: inputBox.width, right: undefined }
         : {}),
       paddingTop: 0,
       paddingBottom: 0,
@@ -983,7 +1037,6 @@ export const AttachlyNativeComposerInput = forwardRef<
     };
   }, [
     baseTypographyInfo,
-    editContentWidth,
     effectiveMeasureFontSize,
     inputBox.width,
     inputBox.x,
@@ -1021,15 +1074,15 @@ export const AttachlyNativeComposerInput = forwardRef<
 
   useEffect(() => {
     if (!hasPills && measuredLines.length > 0) {
-      setMeasuredSnapshot({ text: "", fontSize: 0, lines: [], extraBottomPad: 0 });
+      setMeasuredSnapshot({ text: "", fontSize: 0, lines: [] });
     }
   }, [hasPills, measuredLines.length]);
 
   const measuredContentHeight = useMemo(() => {
     if (measuredLines.length === 0) return 0;
     const lastLine = measuredLines[measuredLines.length - 1]!;
-    return lastLine.y + lastLine.height + measuredSnapshot.extraBottomPad;
-  }, [measuredLines, measuredSnapshot.extraBottomPad]);
+    return lastLine.y + lastLine.height;
+  }, [measuredLines]);
 
   const editLayoutHeight =
     IS_ANDROID && editContentHeight > 0
@@ -1110,7 +1163,7 @@ export const AttachlyNativeComposerInput = forwardRef<
       return;
     }
     const relErr = Math.abs(editLayoutHeight / measuredContentHeight - 1);
-    if (relErr <= 0.045) return;
+    if (relErr <= 0.03) return;
     const timer = setTimeout(() => {
       ANDROID_FONT_SCALE_CACHE.delete(baseTypographyInfo.fontConfigKey);
       setFontCalState(createInitialAndroidFontScaleCalibration(fontCalState.scale));
@@ -1194,6 +1247,8 @@ export const AttachlyNativeComposerInput = forwardRef<
   return (
     <View style={wrapperStyle} onLayout={handleWrapperLayout}>
       {IS_ANDROID && !fontCalState.converged && probeLineHeight <= 0 ? (
+        // Trailing `\n\u200B` forces StaticLayout (not BoringLayout) so line 0 height matches
+        // measureText's StaticLayout pitch instead of BoringLayout's inflated top+bottom padding.
         <Text
           accessible={false}
           pointerEvents="none"
@@ -1202,7 +1257,7 @@ export const AttachlyNativeComposerInput = forwardRef<
           style={probeTextStyle}
           onTextLayout={handleProbeTextLayout}
         >
-          {"Ag"}
+          {"Ag\u200B\n\u200B"}
         </Text>
       ) : null}
       {hasPills ? (
@@ -1251,6 +1306,7 @@ export const AttachlyNativeComposerInput = forwardRef<
                 palette={palette}
                 allowFontScaling={allowFontScaling}
                 maxFontSizeMultiplier={maxFontSizeMultiplier}
+                overhangRight={COMPOSER_PILL_OVERHANG_RIGHT}
               />
             );
           })}
