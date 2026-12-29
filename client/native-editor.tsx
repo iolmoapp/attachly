@@ -11,6 +11,7 @@ import {
 } from "react";
 import {
   Appearance,
+  PixelRatio,
   Platform,
   StyleSheet,
   Text,
@@ -33,16 +34,15 @@ import {
   createInitialAndroidFontScaleCalibration,
   detectThemeModeFromForeground,
   findPillRanges,
-  formatNativePillSpaces,
   mapPillsToMeasuredLines,
   stepAndroidFontScaleCalibration,
   stripNativePillSpaces,
   stripQuotesFromKnownPills,
   type AndroidFontScaleCalibrationState,
   type LinePillRow,
-  type MeasuredSegmentRect,
   type MeasuredTextLine,
   type MentionRange,
+  type PillBoxFrame,
   type PillDescriptor,
   type TextSegment,
 } from "../shared/mentions";
@@ -98,12 +98,28 @@ const CLIP_BLEED_Y = 6;
 // and last-line pill borders never get sliced flat at the preview clip edge.
 const MESSAGE_TOP_CLEARANCE = 4;
 const MESSAGE_BOTTOM_CLEARANCE = 4;
-// 1dp border + 4dp horizontal inner padding on each side; stays strictly inside CLIP_BLEED_X.
-const PILL_OVERHANG_X = 5;
-const COMPOSER_PILL_OVERHANG_RIGHT = 6;
+// Symmetric horizontal overhang (1dp border + 2.5dp inner padding) staying inside CLIP_BLEED_X and
+// leaving clear breathing room inside a normal ASCII space between adjacent words and pills.
+const PILL_OVERHANG_X = 3.5;
 const IS_ANDROID = Platform.OS === "android";
-// Session-scoped Android font-scale calibration shared across composers for the same typography config.
+
+// Session-scoped Android font-scale calibration shared across composers for the same typography.
 const ANDROID_FONT_SCALE_CACHE = new Map<string, number>();
+// Bounded cache of measured single-segment text widths keyed by typography signature + text.
+const SEGMENT_WIDTH_CACHE = new Map<string, number>();
+const MAX_SEGMENT_WIDTH_CACHE = 600;
+
+function readCachedSegmentWidth(key: string): number | undefined {
+  return SEGMENT_WIDTH_CACHE.get(key);
+}
+
+function writeCachedSegmentWidth(key: string, width: number): void {
+  if (SEGMENT_WIDTH_CACHE.size >= MAX_SEGMENT_WIDTH_CACHE) {
+    const firstKey = SEGMENT_WIDTH_CACHE.keys().next().value;
+    if (firstKey !== undefined) SEGMENT_WIDTH_CACHE.delete(firstKey);
+  }
+  SEGMENT_WIDTH_CACHE.set(key, width);
+}
 
 const MESSAGE_SPACER_RESET_STYLE: TextStyle = {
   color: INVISIBLE_NATIVE_TEXT_COLOR,
@@ -201,6 +217,24 @@ export function resolveNativeThemeMode(
   return Appearance.getColorScheme() === "light" ? "light" : "dark";
 }
 
+function buildSpacerFontSignature(
+  spacerTextStyle: StyleProp<TextStyle>,
+  allowFontScaling?: boolean,
+  maxFontSizeMultiplier?: number | null,
+): string {
+  const flat = StyleSheet.flatten(spacerTextStyle) ?? {};
+  return [
+    flat.fontSize ?? "",
+    flat.fontFamily ?? "",
+    flat.fontWeight ?? "",
+    flat.fontStyle ?? "",
+    flat.letterSpacing ?? "",
+    allowFontScaling ?? "",
+    maxFontSizeMultiplier ?? "",
+    PixelRatio.getFontScale(),
+  ].join("|");
+}
+
 interface NativeMeasuredPillRowProps {
   row: LinePillRow;
   leftOffset: number;
@@ -210,15 +244,13 @@ interface NativeMeasuredPillRowProps {
   palette: { fill: string; border: string };
   allowFontScaling?: boolean;
   maxFontSizeMultiplier?: number | null;
-  overhangRight?: number;
-  clampLeftZero?: boolean;
+  minLeft?: number;
   maxRight?: number;
 }
 
 /**
- * Measures a single line's text segments via an invisible flat ruler and calibrates each pill's
- * `{ left, width }` against `onTextLayout`'s real `lineWidth` so horizontal borders stay snug and
- * symmetric regardless of Android BoringLayout, fontScale, custom fonts, or Unistyles scaling.
+ * Measures only the segments up to the last pill on a line (ignoring trailing text so typing after
+ * a pill triggers zero re-layout) and caches per-segment widths keyed by typography + text.
  */
 function NativeMeasuredPillRow({
   row,
@@ -229,194 +261,87 @@ function NativeMeasuredPillRow({
   palette,
   allowFontScaling,
   maxFontSizeMultiplier,
-  overhangRight,
-  clampLeftZero,
+  minLeft,
   maxRight,
 }: NativeMeasuredPillRowProps) {
-  const rulerSegments = useMemo(
-    () =>
-      row.trailingText.length > 0
-        ? [
-            ...row.segments,
-            { kind: "text" as const, text: row.trailingText, key: `l${row.lineIndex}-trail` },
-          ]
-        : row.segments,
-    [row.lineIndex, row.segments, row.trailingText],
+  const fontSig = useMemo(
+    () => buildSpacerFontSignature(spacerTextStyle, allowFontScaling, maxFontSizeMultiplier),
+    [allowFontScaling, maxFontSizeMultiplier, spacerTextStyle],
   );
-  const spacerFontSig =
-    spacerTextStyle &&
-    typeof spacerTextStyle === "object" &&
-    !Array.isArray(spacerTextStyle) &&
-    typeof (spacerTextStyle as TextStyle).fontSize === "number"
-      ? String((spacerTextStyle as TextStyle).fontSize)
-      : "";
-  const segSignature = useMemo(
-    () => `${spacerFontSig}\u001E${rulerSegments.map((s) => `${s.kind}:${s.text}`).join("\u001F")}`,
-    [rulerSegments, spacerFontSig],
-  );
-  const pillOnlySignature = useMemo(
-    () => row.segments.map((s) => `${s.kind}:${s.text}`).join("\u001F"),
-    [row.segments],
+  const [, setMeasureTick] = useState(0);
+  const lastStableFramesRef = useRef<readonly PillBoxFrame[]>([]);
+
+  const segmentKeys = useMemo(
+    () => row.segments.map((seg) => `${fontSig}\u001F${seg.text}`),
+    [fontSig, row.segments],
   );
 
-  // Preserve unchanged prefix rects when only trailing text changes while typing: Android Fabric
-  // does not re-fire `onLayout` on segments whose own `(x, width)` stayed identical.
-  const pendingRef = useRef<{
-    signature: string;
-    fontSig: string;
-    segments: readonly { key: string; text: string }[];
-    rects: Array<MeasuredSegmentRect | undefined>;
-  }>({ signature: segSignature, fontSig: spacerFontSig, segments: rulerSegments, rects: [] });
-
-  if (pendingRef.current.signature !== segSignature) {
-    const sameFont = pendingRef.current.fontSig === spacerFontSig;
-    const prevSegments = pendingRef.current.segments;
-    const prevRects = pendingRef.current.rects;
-    const carried: Array<MeasuredSegmentRect | undefined> = new Array(rulerSegments.length);
-    if (sameFont) {
-      for (let i = 0; i < rulerSegments.length; i += 1) {
-        const prevSeg = prevSegments[i];
-        const nextSeg = rulerSegments[i]!;
-        if (prevSeg && prevSeg.key === nextSeg.key && prevSeg.text === nextSeg.text && prevRects[i]) {
-          carried[i] = prevRects[i];
-        } else {
-          break;
-        }
-      }
-    }
-    pendingRef.current = {
-      signature: segSignature,
-      fontSig: spacerFontSig,
-      segments: rulerSegments,
-      rects: carried,
-    };
+  const widths: Array<number | undefined> = segmentKeys.map((k) => readCachedSegmentWidth(k));
+  const missingIndices: number[] = [];
+  for (let i = 0; i < widths.length; i += 1) {
+    if (widths[i] === undefined) missingIndices.push(i);
   }
 
-  const [measured, setMeasured] = useState<{
-    signature: string;
-    rects: readonly MeasuredSegmentRect[];
-    totalWidth: number;
-  } | null>(null);
+  let frames: readonly PillBoxFrame[];
+  if (missingIndices.length === 0) {
+    frames = computeNativePillBoxFrames({
+      segments: row.segments,
+      segmentWidths: widths,
+      overhangX: PILL_OVERHANG_X,
+      minLeft,
+      maxRight,
+    });
+    lastStableFramesRef.current = frames;
+  } else {
+    // Keep previously measured pill boxes visible for the single frame while a new prefix measures
+    // so pills never flicker or vanish while typing.
+    frames = lastStableFramesRef.current;
+  }
 
-  const commitIfComplete = useCallback(
-    (signature: string, rects: readonly (MeasuredSegmentRect | undefined)[], expectedLen: number) => {
-      if (rects.length < expectedLen) return;
-      let totalWidth = 0;
-      const complete: MeasuredSegmentRect[] = [];
-      for (let i = 0; i < expectedLen; i += 1) {
-        const item = rects[i];
-        if (!item) return;
-        complete.push(item);
-        const end = item.x + item.width;
-        if (end > totalWidth) totalWidth = end;
-      }
-      setMeasured((prev) => {
-        if (
-          prev &&
-          prev.signature === signature &&
-          Math.abs(prev.totalWidth - totalWidth) < 0.25 &&
-          prev.rects.length === complete.length &&
-          prev.rects.every(
-            (r, idx) =>
-              Math.abs(r.x - complete[idx]!.x) < 0.25 &&
-              Math.abs(r.width - complete[idx]!.width) < 0.25,
-          )
-        ) {
-          return prev;
-        }
-        return { signature, rects: complete, totalWidth };
-      });
-    },
-    [],
-  );
-
-  // If trailing text was deleted back to an already-measured prefix, commit immediately without
-  // waiting for a non-existent `onLayout` event on the unchanged segments.
-  useEffect(() => {
-    const store = pendingRef.current;
-    if (store.signature === segSignature) {
-      commitIfComplete(segSignature, store.rects, rulerSegments.length);
-    }
-  }, [commitIfComplete, rulerSegments.length, segSignature]);
-
-  const handleSegmentLayout = useCallback(
-    (index: number, event: LayoutChangeEvent) => {
-      const layout = event?.nativeEvent?.layout;
-      if (!layout || !Number.isFinite(layout.x) || !Number.isFinite(layout.width)) return;
-      const store = pendingRef.current;
-      if (store.signature !== segSignature) return;
-      store.rects[index] = { x: layout.x, width: layout.width };
-      commitIfComplete(segSignature, store.rects, rulerSegments.length);
-    },
-    [commitIfComplete, rulerSegments.length, segSignature],
-  );
-
-  const lastStableFramesRef = useRef<{
-    pillSig: string;
-    frames: readonly { key: string; left: number; width: number }[];
-  }>({ pillSig: "", frames: [] });
-
-  const frames = useMemo(() => {
-    if (measured && measured.signature === segSignature) {
-      const computed = computeNativePillBoxFrames({
-        segments: row.segments,
-        segmentRects: measured.rects,
-        totalSpacerWidth: measured.totalWidth,
-        lineWidth: row.lineWidth,
-        overhangX: PILL_OVERHANG_X,
-        overhangRight,
-        clampLeftZero,
-        maxRight,
-      });
-      lastStableFramesRef.current = { pillSig: pillOnlySignature, frames: computed };
-      return computed;
-    }
-    // Keep the previously measured pill boxes visible for the single frame while newly typed
-    // trailing text finishes measuring so pills never flicker or vanish while typing.
-    if (lastStableFramesRef.current.pillSig === pillOnlySignature) {
-      return lastStableFramesRef.current.frames;
-    }
-    return [];
-  }, [
-    clampLeftZero,
-    maxRight,
-    measured,
-    overhangRight,
-    pillOnlySignature,
-    row.lineWidth,
-    row.segments,
-    segSignature,
-  ]);
+  const handleSegmentLayout = useCallback((cacheKey: string, event: LayoutChangeEvent) => {
+    const w = event?.nativeEvent?.layout?.width;
+    if (typeof w !== "number" || !Number.isFinite(w) || w < 0) return;
+    const prev = readCachedSegmentWidth(cacheKey);
+    if (prev !== undefined && Math.abs(prev - w) < 0.25) return;
+    writeCachedSegmentWidth(cacheKey, w);
+    setMeasureTick((n) => n + 1);
+  }, []);
 
   return (
     <>
-      <View
-        pointerEvents="none"
-        accessible={false}
-        style={{
-          position: "absolute",
-          left: 0,
-          top,
-          width: 4000,
-          height,
-          flexDirection: "row",
-          alignItems: "center",
-          opacity: 0,
-        }}
-      >
-        {rulerSegments.map((seg, idx) => (
-          <Text
-            key={seg.key}
-            accessible={false}
-            allowFontScaling={allowFontScaling}
-            maxFontSizeMultiplier={maxFontSizeMultiplier}
-            style={spacerTextStyle}
-            onLayout={(event) => handleSegmentLayout(idx, event)}
-          >
-            {seg.text}
-          </Text>
-        ))}
-      </View>
+      {missingIndices.length > 0 ? (
+        <View
+          pointerEvents="none"
+          accessible={false}
+          style={{
+            position: "absolute",
+            left: 0,
+            top,
+            width: 4000,
+            height,
+            flexDirection: "row",
+            alignItems: "center",
+            opacity: 0,
+          }}
+        >
+          {missingIndices.map((idx) => {
+            const seg = row.segments[idx]!;
+            const cacheKey = segmentKeys[idx]!;
+            return (
+              <Text
+                key={`${idx}:${cacheKey}`}
+                accessible={false}
+                allowFontScaling={allowFontScaling}
+                maxFontSizeMultiplier={maxFontSizeMultiplier}
+                style={spacerTextStyle}
+                onLayout={(event) => handleSegmentLayout(cacheKey, event)}
+              >
+                {seg.text}
+              </Text>
+            );
+          })}
+        </View>
+      ) : null}
       {frames.map((frame) => (
         <View
           key={frame.key}
@@ -524,7 +449,7 @@ function areMeasuredLinesEqual(
 /**
  * Native iOS & Android composer wrapper that keeps Paseo's real PasteInput/TextInput on top
  * (preserving Gboard/iOS IME, paste, cursor, and selection) while drawing rounded bordered
- * neutral-grey pill `<View>`s aligned to `onTextLayout` lines and Android's `getExtendedPaddingTop`.
+ * neutral-grey pill `<View>`s aligned 1:1 with `EditText`'s `highQuality` line layout.
  */
 export const AttachlyNativeComposerInput = forwardRef<
   EditingTextInputHandleLike,
@@ -547,8 +472,8 @@ export const AttachlyNativeComposerInput = forwardRef<
     ...rest
   } = props;
 
-  const initialValue =
-    typeof rest.initialValue === "string" ? stripNativePillSpaces(rest.initialValue) : "";
+  const rawInitialValue = typeof rest.initialValue === "string" ? rest.initialValue : "";
+  const initialValue = stripNativePillSpaces(rawInitialValue);
   const multiline = rest.multiline !== false;
   const allowFontScaling =
     typeof rest.allowFontScaling === "boolean" ? rest.allowFontScaling : undefined;
@@ -562,16 +487,6 @@ export const AttachlyNativeComposerInput = forwardRef<
     start: initialValue.length,
     end: initialValue.length,
   });
-  const initialFormattedRef = useRef<string | null>(null);
-  if (initialFormattedRef.current === null) {
-    const initialPills =
-      initialValue.length > 0 && pillLookup.size > 0
-        ? findPillRanges(initialValue, pillLookup, { activeMention })
-        : [];
-    initialFormattedRef.current = formatNativePillSpaces(initialValue, initialPills);
-  }
-  const nativeTextRef = useRef<string>(initialFormattedRef.current);
-  const skipEchoTextRef = useRef<string | null>(null);
   const [localText, setLocalText] = useState<string>(initialValue);
   const [scrollOffsetY, setScrollOffsetY] = useState<number>(0);
   const [inputHeight, setInputHeight] = useState<number>(0);
@@ -580,7 +495,6 @@ export const AttachlyNativeComposerInput = forwardRef<
     width: 0,
   });
   const [editContentHeight, setEditContentHeight] = useState<number>(0);
-  const [probeLineHeight, setProbeLineHeight] = useState<number>(0);
   const lastStableScaleRef = useRef<number>(1);
   // Tracks pills already rendered on screen so tapping right after a pill still deletes it atomically.
   const renderedPillKeysRef = useRef<Set<string>>(new Set());
@@ -600,7 +514,7 @@ export const AttachlyNativeComposerInput = forwardRef<
       typography.fontSize > 0
         ? typography.fontSize
         : 14;
-    const fontConfigKey = `${baseFontSize}:${String(typography.fontFamily ?? "")}:${String(allowFontScaling ?? "")}:${String(maxFontSizeMultiplier ?? "")}`;
+    const fontConfigKey = `${baseFontSize}:${String(typography.fontFamily ?? "")}:${String(allowFontScaling ?? "")}:${String(maxFontSizeMultiplier ?? "")}:${PixelRatio.getFontScale()}`;
     return { flat, typography, baseFontSize, fontConfigKey };
   }, [allowFontScaling, maxFontSizeMultiplier, style]);
 
@@ -620,29 +534,20 @@ export const AttachlyNativeComposerInput = forwardRef<
     if (fontConfigKeyRef.current === baseTypographyInfo.fontConfigKey) return;
     fontConfigKeyRef.current = baseTypographyInfo.fontConfigKey;
     const cached = ANDROID_FONT_SCALE_CACHE.get(baseTypographyInfo.fontConfigKey);
-    setProbeLineHeight(0);
     setFontCalState(
       cached !== undefined
         ? { ...createInitialAndroidFontScaleCalibration(cached), converged: true }
         : createInitialAndroidFontScaleCalibration(1),
     );
   }, [baseTypographyInfo.fontConfigKey]);
-  const [messageWidth, setMessageWidth] = useState<number>(0);
-
-  const handleMessageWrapperLayout = useCallback((event: LayoutChangeEvent) => {
-    const w = event?.nativeEvent?.layout?.width;
-    if (typeof w === "number" && Number.isFinite(w) && w > CLIP_BLEED_X * 2) {
-      const inner = w - CLIP_BLEED_X * 2;
-      setMessageWidth((prev) => (Math.abs(prev - inner) >= 0.5 ? inner : prev));
-    }
-  }, []);
 
   const syncedExternalText = useSyncExternalStore(
     textSource ? textSource.subscribe : NOOP_SUBSCRIBE,
     textSource ? textSource.getSnapshot : EMPTY_SNAPSHOT,
     textSource ? textSource.getSnapshot : EMPTY_SNAPSHOT,
   );
-  const liveText = stripNativePillSpaces(textSource ? syncedExternalText : localText);
+  const rawLiveText = textSource ? syncedExternalText : localText;
+  const liveText = stripNativePillSpaces(rawLiveText);
 
   const liveTextRef = useRef<string>(liveText);
   liveTextRef.current = liveText;
@@ -668,6 +573,14 @@ export const AttachlyNativeComposerInput = forwardRef<
     }
   }, [initialValue, textSource]);
 
+  // Heal any legacy EN/EM spaces left over in an open draft back to canonical ASCII spaces.
+  useEffect(() => {
+    if (rawLiveText !== liveText) {
+      innerRef.current?.replaceText(liveText, selectionRef.current);
+      onChangeTextRef.current?.(liveText);
+    }
+  }, [liveText, rawLiveText]);
+
   useEffect(() => {
     if (liveText.length === 0) {
       renderedPillKeysRef.current.clear();
@@ -687,14 +600,10 @@ export const AttachlyNativeComposerInput = forwardRef<
       selection: selectionRef.current,
     });
     if (!normalized.changed) return;
-    const nextPills = findPillRanges(normalized.text, pillLookup, { activeMention });
-    const nextDisplay = formatNativePillSpaces(normalized.text, nextPills);
     liveTextRef.current = normalized.text;
-    nativeTextRef.current = nextDisplay;
-    skipEchoTextRef.current = nextDisplay;
     selectionRef.current = normalized.selection;
     if (!textSource) setLocalText(normalized.text);
-    innerRef.current?.replaceText(nextDisplay, normalized.selection);
+    innerRef.current?.replaceText(normalized.text, normalized.selection);
     onChangeTextRef.current?.(normalized.text);
   }, [activeMention, liveText, pillLookup, textSource]);
 
@@ -737,13 +646,7 @@ export const AttachlyNativeComposerInput = forwardRef<
         options?: unknown,
       ) => {
         const canonical = stripNativePillSpaces(nextText);
-        const nextPills =
-          canonical.length > 0 && pillLookupRef.current.size > 0
-            ? findPillRanges(canonical, pillLookupRef.current)
-            : [];
-        const formatted = formatNativePillSpaces(canonical, nextPills);
         liveTextRef.current = canonical;
-        nativeTextRef.current = formatted;
         if (selection) selectionRef.current = selection;
         if (!textSource) setLocalText(canonical);
         if (canonical.length === 0) setScrollOffsetY(0);
@@ -751,7 +654,7 @@ export const AttachlyNativeComposerInput = forwardRef<
           innerRef.current?.replaceText as
             | ((text: string, sel?: { start: number; end: number }, opts?: unknown) => void)
             | undefined
-        )?.(formatted, selection, options);
+        )?.(canonical, selection, options);
       },
       setSelection: (selection: { start: number; end: number }) => {
         selectionRef.current = selection;
@@ -759,8 +662,6 @@ export const AttachlyNativeComposerInput = forwardRef<
       },
       reset: () => {
         liveTextRef.current = "";
-        nativeTextRef.current = "";
-        skipEchoTextRef.current = null;
         renderedPillKeysRef.current.clear();
         if (!textSource) setLocalText("");
         setScrollOffsetY(0);
@@ -775,14 +676,6 @@ export const AttachlyNativeComposerInput = forwardRef<
 
   const handleChangeText = useCallback(
     (rawNextText: string) => {
-      if (skipEchoTextRef.current !== null && rawNextText === skipEchoTextRef.current) {
-        skipEchoTextRef.current = null;
-        nativeTextRef.current = rawNextText;
-        return;
-      }
-      skipEchoTextRef.current = null;
-      nativeTextRef.current = rawNextText;
-
       const nextText = stripNativePillSpaces(rawNextText);
       const prevText = liveTextRef.current;
 
@@ -802,21 +695,12 @@ export const AttachlyNativeComposerInput = forwardRef<
           justInsertedEnd: lastInsertedPillEndRef.current,
         });
         if (deleted) {
-          const remainingPills =
-            deleted.text.length > 0
-              ? findPillRanges(deleted.text, pillLookupRef.current, {
-                  activeMention: activeMentionRef.current,
-                })
-              : [];
-          const nextDisplay = formatNativePillSpaces(deleted.text, remainingPills);
           liveTextRef.current = deleted.text;
-          nativeTextRef.current = nextDisplay;
-          skipEchoTextRef.current = nextDisplay;
           selectionRef.current = { start: deleted.cursor, end: deleted.cursor };
           lastInsertedPillEndRef.current = null;
           if (!textSource) setLocalText(deleted.text);
           if (deleted.text.length === 0) setScrollOffsetY(0);
-          innerRef.current?.replaceText(nextDisplay, {
+          innerRef.current?.replaceText(deleted.text, {
             start: deleted.cursor,
             end: deleted.cursor,
           });
@@ -852,20 +736,17 @@ export const AttachlyNativeComposerInput = forwardRef<
   const handleContentSizeChange = useCallback(
     (event: NativeSyntheticEvent<TextInputContentSizeChangeEventData>) => {
       const nextH = event?.nativeEvent?.contentSize?.height;
-      if (typeof nextH === "number" && Number.isFinite(nextH) && nextH > 0) {
+      const nextW = event?.nativeEvent?.contentSize?.width;
+      // Ignore Android's transient pre-layout width=0 single-line height on multi-line drafts.
+      const isTransientZeroWidth =
+        IS_ANDROID && liveTextRef.current.length > 0 && (!Number.isFinite(nextW) || (nextW ?? 0) <= 0);
+      if (!isTransientZeroWidth && typeof nextH === "number" && Number.isFinite(nextH) && nextH > 0) {
         setEditContentHeight((prev) => (Math.abs(prev - nextH) >= 0.25 ? nextH : prev));
       }
       onContentSizeChangeRef.current?.(event);
     },
     [],
   );
-
-  const handleProbeTextLayout = useCallback((event: NativeSyntheticEvent<TextLayoutEventData>) => {
-    const first = event?.nativeEvent?.lines?.[0];
-    if (first && typeof first.height === "number" && Number.isFinite(first.height) && first.height > 0) {
-      setProbeLineHeight((prev) => (Math.abs(prev - first.height) >= 0.1 ? first.height : prev));
-    }
-  }, []);
 
   const updateInputHeight = useCallback((height: unknown) => {
     if (typeof height === "number" && Number.isFinite(height) && height > 0) {
@@ -927,9 +808,9 @@ export const AttachlyNativeComposerInput = forwardRef<
     (event: NativeSyntheticEvent<TextLayoutEventData>) => {
       const raw = event?.nativeEvent?.lines;
       if (!Array.isArray(raw)) return;
-      // Strip the synthetic trailing `\n\u200B` sentinel line used on Android to force StaticLayout.
+      // Strip the synthetic trailing `\n ` ASCII sentinel line used on Android to force StaticLayout.
       const trimmed =
-        IS_ANDROID && raw.length > 1 && raw[raw.length - 1]?.text === "\u200B"
+        IS_ANDROID && raw.length > 1 && raw[raw.length - 1]?.text === " "
           ? raw.slice(0, -1)
           : raw;
       const next = normalizeMeasuredLines(trimmed);
@@ -949,7 +830,6 @@ export const AttachlyNativeComposerInput = forwardRef<
   const {
     wrapperStyle,
     adjustedInputStyle,
-    probeTextStyle,
     measureTextStyle,
     spacerTextStyle,
     palette,
@@ -1005,19 +885,6 @@ export const AttachlyNativeComposerInput = forwardRef<
       color: INVISIBLE_NATIVE_TEXT_COLOR,
     };
 
-    const probe: TextStyle = {
-      position: "absolute",
-      top: 0,
-      left: 0,
-      opacity: 0,
-      ...typography,
-      paddingTop: 0,
-      paddingBottom: 0,
-      paddingLeft: 0,
-      paddingRight: 0,
-      color: INVISIBLE_NATIVE_TEXT_COLOR,
-    };
-
     const spacer: TextStyle = {
       ...calibratedTypography,
       color: INVISIBLE_NATIVE_TEXT_COLOR,
@@ -1027,7 +894,6 @@ export const AttachlyNativeComposerInput = forwardRef<
     return {
       wrapperStyle: isFullscreen ? FULLSCREEN_WRAPPER_STYLE : COMPACT_WRAPPER_STYLE,
       adjustedInputStyle: [style, explicitPadding],
-      probeTextStyle: probe,
       measureTextStyle: measure,
       spacerTextStyle: spacer,
       palette: NATIVE_PILL_PALETTE[mode],
@@ -1056,21 +922,8 @@ export const AttachlyNativeComposerInput = forwardRef<
     renderedPillKeysRef.current.add(`${pill.start}:${pill.rawToken}`);
   }
   const hasPills = pillRanges.length > 0;
-  const displayText = useMemo(
-    () => formatNativePillSpaces(liveText, pillRanges),
-    [liveText, pillRanges],
-  );
+  const displayText = liveText;
   displayTextRef.current = displayText;
-
-  // Keep native EditText boundary spaces widened around pills (e.g. synced Mac drafts or newly typed spaces)
-  // without ever firing during normal word typing away from pill edges.
-  useEffect(() => {
-    if (displayText === nativeTextRef.current) return;
-    if (stripNativePillSpaces(nativeTextRef.current) !== liveText) return;
-    nativeTextRef.current = displayText;
-    skipEchoTextRef.current = displayText;
-    innerRef.current?.replaceText(displayText, selectionRef.current);
-  }, [displayText, liveText]);
 
   useEffect(() => {
     if (!hasPills && measuredLines.length > 0) {
@@ -1089,35 +942,8 @@ export const AttachlyNativeComposerInput = forwardRef<
       ? Math.max(0, editContentHeight - paddingTop - paddingBottom)
       : 0;
 
-  // Fast 1-line Android calibration: lock onto exact EditText-vs-<Text> font scale on the very
-  // first single-line character (even before any pill is inserted) and cache across composers.
-  useEffect(() => {
-    if (!IS_ANDROID || fontCalState.converged) return;
-    if (liveText.length === 0 || liveText.includes("\n")) return;
-    if (editLayoutHeight <= 0 || probeLineHeight <= 0) return;
-    if (editLayoutHeight >= probeLineHeight * 1.42) return;
-    const direct = Math.round((editLayoutHeight / probeLineHeight) * 10000) / 10000;
-    if (direct < 0.78 || direct > 1.15) return;
-    ANDROID_FONT_SCALE_CACHE.set(baseTypographyInfo.fontConfigKey, direct);
-    setFontCalState({
-      scale: direct,
-      lo: direct,
-      hi: direct,
-      attempts: 1,
-      converged: true,
-      bestScale: direct,
-      bestRelErr: 0,
-    });
-  }, [
-    baseTypographyInfo.fontConfigKey,
-    editLayoutHeight,
-    fontCalState.converged,
-    liveText,
-    probeLineHeight,
-  ]);
-
-  // Multi-line cold-start Android calibration: converge measureText fontSize against EditText's
-  // actual DynamicLayout height so wrapped line breaks & horizontal widths match 1:1.
+  // Converge Android measureText fontSize against PasteInputEditText's live DynamicLayout height
+  // (e.g. 14sp vs 15sp on RN Fabric PasteInput) so wrapped breaks & pill positions lock 1:1.
   useEffect(() => {
     if (!IS_ANDROID || fontCalState.converged || !hasPills) return;
     if (editLayoutHeight <= 0 || measuredContentHeight <= 0 || measuredLines.length === 0) return;
@@ -1132,6 +958,7 @@ export const AttachlyNativeComposerInput = forwardRef<
       editLayoutHeight,
       measuredContentHeight,
       measuredLineCount: measuredLines.length,
+      baseFontSize: baseTypographyInfo.baseFontSize,
     });
     if (next !== fontCalState) {
       if (next.converged) {
@@ -1140,42 +967,12 @@ export const AttachlyNativeComposerInput = forwardRef<
       setFontCalState(next);
     }
   }, [
+    baseTypographyInfo.baseFontSize,
     baseTypographyInfo.fontConfigKey,
     displayText,
     editLayoutHeight,
     effectiveMeasureFontSizeNum,
     fontCalState,
-    hasPills,
-    measuredContentHeight,
-    measuredLines.length,
-    measuredSnapshot.fontSize,
-    measuredSnapshot.text,
-  ]);
-
-  // Self-heal if a cached/converged calibration shows sustained (>250ms idle) height divergence.
-  useEffect(() => {
-    if (!IS_ANDROID || !fontCalState.converged || !hasPills) return;
-    if (editLayoutHeight <= 0 || measuredContentHeight <= 0 || measuredLines.length === 0) return;
-    if (
-      measuredSnapshot.text !== displayText ||
-      Math.abs(measuredSnapshot.fontSize - effectiveMeasureFontSizeNum) >= 0.01
-    ) {
-      return;
-    }
-    const relErr = Math.abs(editLayoutHeight / measuredContentHeight - 1);
-    if (relErr <= 0.03) return;
-    const timer = setTimeout(() => {
-      ANDROID_FONT_SCALE_CACHE.delete(baseTypographyInfo.fontConfigKey);
-      setFontCalState(createInitialAndroidFontScaleCalibration(fontCalState.scale));
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [
-    baseTypographyInfo.fontConfigKey,
-    displayText,
-    editLayoutHeight,
-    effectiveMeasureFontSizeNum,
-    fontCalState.converged,
-    fontCalState.scale,
     hasPills,
     measuredContentHeight,
     measuredLines.length,
@@ -1233,7 +1030,7 @@ export const AttachlyNativeComposerInput = forwardRef<
   // Render OrigType via origJsx so attachlyJsx never re-intercepts the wrapped input.
   const nativeInputElement = origJsx(OrigType, {
     ...rest,
-    initialValue: initialFormattedRef.current,
+    initialValue,
     ...(androidIntrinsicHeight !== undefined ? { androidIntrinsicHeight } : {}),
     ref: innerRef,
     style: adjustedInputStyle,
@@ -1246,35 +1043,20 @@ export const AttachlyNativeComposerInput = forwardRef<
 
   return (
     <View style={wrapperStyle} onLayout={handleWrapperLayout}>
-      {IS_ANDROID && !fontCalState.converged && probeLineHeight <= 0 ? (
-        // Trailing `\n\u200B` forces StaticLayout (not BoringLayout) so line 0 height matches
-        // measureText's StaticLayout pitch instead of BoringLayout's inflated top+bottom padding.
-        <Text
-          accessible={false}
-          pointerEvents="none"
-          allowFontScaling={allowFontScaling}
-          maxFontSizeMultiplier={maxFontSizeMultiplier}
-          style={probeTextStyle}
-          onTextLayout={handleProbeTextLayout}
-        >
-          {"Ag\u200B\n\u200B"}
-        </Text>
-      ) : null}
       {hasPills ? (
-        // Android EditText uses BREAK_STRATEGY_SIMPLE (greedy), whereas <Text> defaults to
-        // HIGH_QUALITY (Knuth-Plass balancing) which wraps early at punctuation like `.jpg`;
-        // trailing `\n\u200B` forces StaticLayout on 1-line drafts so BoringLayout never inflates width.
+        // ReactEditText / PasteInputEditText on Android defaults to BREAK_STRATEGY_HIGH_QUALITY;
+        // trailing pure-ASCII `\n ` forces StaticLayout on 1-line drafts with zero fallback-font drift.
         <Text
           key={IS_ANDROID && !fontCalState.converged ? `cal-${fontCalState.attempts}` : "cal-ready"}
           accessible={false}
           pointerEvents="none"
           allowFontScaling={allowFontScaling}
           maxFontSizeMultiplier={maxFontSizeMultiplier}
-          textBreakStrategy={IS_ANDROID ? "simple" : undefined}
+          textBreakStrategy={IS_ANDROID ? "highQuality" : undefined}
           style={measureTextStyle}
           onTextLayout={handleMeasureTextLayout}
         >
-          {IS_ANDROID ? `${displayText}\u200B\n\u200B` : `${displayText}\u200B`}
+          {IS_ANDROID ? `${displayText}\n ` : `${displayText}\u200B`}
         </Text>
       ) : null}
       {pillRows.length > 0 ? (
@@ -1306,7 +1088,6 @@ export const AttachlyNativeComposerInput = forwardRef<
                 palette={palette}
                 allowFontScaling={allowFontScaling}
                 maxFontSizeMultiplier={maxFontSizeMultiplier}
-                overhangRight={COMPOSER_PILL_OVERHANG_RIGHT}
               />
             );
           })}
@@ -1366,30 +1147,19 @@ export function AttachlyNativeMessageText({
   const { displayText, displayPillRanges, displaySegments } = useMemo(() => {
     let raw = "";
     const ranges: Array<{ start: number; end: number }> = [];
-    for (const seg of segments) {
+    const mappedSegments = segments.map((seg, idx) => {
       if (seg.kind === "text") {
-        raw += seg.text;
-      } else {
-        const start = raw.length;
-        raw += seg.displayLabel;
-        ranges.push({ start, end: raw.length });
+        const text = stripNativePillSpaces(seg.text);
+        raw += text;
+        return { kind: "text" as const, text, key: `msg-txt-${idx}` };
       }
-    }
-    const spaced = formatNativePillSpaces(raw, ranges);
-    let offset = 0;
-    const mappedSegments = segments.map((seg) => {
-      if (seg.kind === "text") {
-        const len = seg.text.length;
-        const text = spaced.slice(offset, offset + len);
-        offset += len;
-        return { kind: "text" as const, text, key: `msg-txt-${offset}` };
-      }
-      const len = seg.displayLabel.length;
-      const text = spaced.slice(offset, offset + len);
-      offset += len;
+      const start = raw.length;
+      const text = seg.displayLabel;
+      raw += text;
+      ranges.push({ start, end: raw.length });
       return { kind: "pill" as const, text, key: `msg-pill-${seg.start}` };
     });
-    return { displayText: spaced, displayPillRanges: ranges, displaySegments: mappedSegments };
+    return { displayText: raw, displayPillRanges: ranges, displaySegments: mappedSegments };
   }, [segments]);
 
   const { spacerTextStyle, palette, pillTintStyle, paddingTop, paddingLeft } = useMemo(() => {
@@ -1452,7 +1222,9 @@ export function AttachlyNativeMessageText({
               isAndroid: IS_ANDROID,
             });
             const maxRight =
-              messageWidth > 0 ? Math.max(0, messageWidth - paddingLeft - row.lineX) : undefined;
+              messageWidth > 0
+                ? Math.max(0, messageWidth + CLIP_BLEED_X - 1 - paddingLeft - row.lineX)
+                : undefined;
             return (
               <NativeMeasuredPillRow
                 key={`row-${row.lineIndex}`}
@@ -1464,7 +1236,6 @@ export function AttachlyNativeMessageText({
                 palette={palette}
                 allowFontScaling={allowFontScaling}
                 maxFontSizeMultiplier={maxFontSizeMultiplier}
-                clampLeftZero
                 maxRight={maxRight}
               />
             );

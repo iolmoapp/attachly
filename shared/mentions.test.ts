@@ -14,7 +14,6 @@ import {
   buildPathReferenceAttachment,
   buildSentMessagePillLookup,
   computeAndroidExtendedPaddingTop,
-  computeNativeHorizontalScale,
   computeNativePillBackspaceEdit,
   computeNativePillBoxFrames,
   computeNativePillRowMetrics,
@@ -30,11 +29,9 @@ import {
   filterAttachmentMentionItems,
   findActiveAtMention,
   findPillRanges,
-  formatNativePillSpaces,
   hasActiveSlashCommand,
   isMacAppBundlePath,
   mapPillsToMeasuredLines,
-  NATIVE_PILL_SPACE,
   nextMessageQuoteNumber,
   parseColorRgb,
   parseMessageQuoteText,
@@ -1135,51 +1132,13 @@ test("cold-start plugin_resource quote attachments number contiguously, deduplic
   assert.equal(pills[0]?.displayLabel, "@quote-1");
 });
 
-test("formatNativePillSpaces widens boundary spaces 1-to-1 around mobile pills without touching internal spaces or lengths", () => {
-  const attachments = [
-    {
-      kind: "image",
-      metadata: {
-        id: "img-a",
-        mimeType: "image/jpeg",
-        fileName: "1000063064.jpg",
-      },
-    },
-    {
-      kind: "image",
-      metadata: {
-        id: "img-b",
-        mimeType: "image/png",
-        fileName: "Screenshot 2026-12-28 alle 21.43.30.png",
-      },
-    },
-  ];
-  const items = buildAttachmentMentionItems(attachments, new Set());
-  const lookup = buildComposerPillLookup(items);
-
-  const canonical =
-    "on mobile @1000063064.jpg there, on mac @Screenshot 2026-12-28 alle 21.43.30.png there";
-  const pills = findPillRanges(canonical, lookup);
-  const spaced = formatNativePillSpaces(canonical, pills);
-
-  // Strict 1-to-1 length invariance keeps cursor offsets & pill ranges identical.
-  assert.equal(spaced.length, canonical.length);
+test("stripNativePillSpaces normalizes legacy EN/EM spaces back to canonical ASCII spaces", () => {
+  const legacy = "on mobile\u2003@1000063064.jpg\u2003there, and\u2002@shot.png\u2003now";
   assert.equal(
-    spaced,
-    `on mobile${NATIVE_PILL_SPACE}@1000063064.jpg${NATIVE_PILL_SPACE}there, on mac${NATIVE_PILL_SPACE}@Screenshot 2026-12-28 alle 21.43.30.png${NATIVE_PILL_SPACE}there`,
+    stripNativePillSpaces(legacy),
+    "on mobile @1000063064.jpg there, and @shot.png now",
   );
-  // Stripping restores exact canonical ASCII spaces.
-  assert.equal(stripNativePillSpaces(spaced), canonical);
-
-  // Adjacent pills widen their shared separating space cleanly.
-  const adjacent = "@1000063064.jpg @Screenshot 2026-12-28 alle 21.43.30.png ";
-  const adjPills = findPillRanges(adjacent, lookup);
-  const adjSpaced = formatNativePillSpaces(adjacent, adjPills);
-  assert.equal(
-    adjSpaced,
-    `@1000063064.jpg${NATIVE_PILL_SPACE}@Screenshot 2026-12-28 alle 21.43.30.png${NATIVE_PILL_SPACE}`,
-  );
-  assert.equal(stripNativePillSpaces(adjSpaced), adjacent);
+  assert.equal(stripNativePillSpaces("plain ascii text"), "plain ascii text");
 });
 
 test("computeNativeVerticalScale and computeNativePillRowMetrics eliminate Android multi-line drift and box bloat", () => {
@@ -1225,56 +1184,40 @@ test("computeNativeVerticalScale and computeNativePillRowMetrics eliminate Andro
     0.92,
   );
 
-  // 3. Extends upper and lower padding symmetrically around [capTop, baseline] across both top
-  //    and middle lines (even when a middle line has no top font padding) without colliding lines.
+  // 3. Centers optically around [capTop, baseline] across both top and middle lines while
+  //    clearing descenders and leaving a crisp inter-line gap between stacked pill rows.
   const line0 = computeNativePillRowMetrics({
     lineY: 0,
-    lineHeight: 21.4,
-    ascender: 15.5,
-    descender: 5.4,
-    capHeight: 12.6,
+    lineHeight: 19.38,
+    ascender: 16.0,
+    descender: 3.38,
+    capHeight: 12.46,
     scaleY: 1,
     isAndroid: true,
   });
   const line5 = computeNativePillRowMetrics({
-    lineY: 107.0,
-    lineHeight: 21.4,
-    ascender: 13.0,
-    descender: 5.4,
-    capHeight: 12.6,
+    lineY: 96.9,
+    lineHeight: 19.38,
+    ascender: 16.0,
+    descender: 3.38,
+    capHeight: 12.46,
     scaleY: 1,
     isAndroid: true,
   });
   assert.equal(line0.explicitBoxHeight, true);
   assert.equal(line5.explicitBoxHeight, true);
-  assert.ok(line0.height <= 21.4 - 1.19);
-  assert.ok(line5.height <= 21.4 - 1.19);
-  // Both L0 and L5 get identical generous upper clearance above cap top (>= 3dp) and clear descenders.
-  const l0CapTop = 0 + 15.5 - 12.6;
-  const l5CapTop = 107.0 + 13.0 - 12.6;
+  assert.ok(line0.height <= 19.38 - 1.09);
+  assert.ok(line5.height <= 19.38 - 1.09);
+  const l0CapTop = 0 + 16.0 - 12.46;
+  const l5CapTop = 96.9 + 16.0 - 12.46;
   const l0TopPad = l0CapTop - line0.top;
   const l5TopPad = l5CapTop - line5.top;
-  assert.ok(l0TopPad >= 3.0, `expected >= 3dp above caps on L0, got ${l0TopPad}`);
+  assert.ok(l0TopPad >= 1.6, `expected >= 1.6dp above caps on L0, got ${l0TopPad}`);
   assert.ok(Math.abs(l0TopPad - l5TopPad) < 0.01, "L0 and L5 top clearance must match");
-  const l5BottomPad = line5.top + line5.height - (107.0 + 13.0);
-  assert.ok(l5BottomPad >= 12.6 * 0.28 + 0.79, "bottom padding must clear p/g descenders");
+  const l5BottomPad = line5.top + line5.height - (96.9 + 16.0);
+  assert.ok(l5BottomPad >= 12.46 * 0.28 + 0.4, "bottom padding must clear p/g descenders");
 
-  // 4. Tall line heights receive exact equal upper and lower extension around caps & baseline.
-  const tallLine = computeNativePillRowMetrics({
-    lineY: 0,
-    lineHeight: 26,
-    ascender: 18,
-    descender: 6,
-    capHeight: 12,
-    scaleY: 1,
-    isAndroid: true,
-  });
-  const tallCapTop = 18 - 12;
-  const tallTopPad = tallCapTop - tallLine.top;
-  const tallBottomPad = tallLine.top + tallLine.height - 18;
-  assert.ok(Math.abs(tallTopPad - tallBottomPad) < 0.01);
-
-  // 5. iOS keeps exact CoreText lineY and lineHeight untouched.
+  // 4. iOS keeps exact CoreText lineY and lineHeight untouched.
   assert.deepEqual(
     computeNativePillRowMetrics({
       lineY: 60,
@@ -1353,19 +1296,7 @@ test("resolveEditingActiveMention pillifies immediately on autocomplete pick or 
   );
 });
 
-test("computeNativeHorizontalScale and computeNativePillBoxFrames eliminate Android horizontal pill bloat symmetrically", () => {
-  // 1. Calibrates +7.1% spacer overshoot against real onTextLayout lineWidth.
-  const scale = computeNativeHorizontalScale({
-    lineWidth: 270.5,
-    spacerLineWidth: 288.6,
-  });
-  assert.ok(Math.abs(scale - 270.5 / 288.6) < 0.0001);
-
-  // 2. Falls back to 1 on unmeasured or out-of-range ratios.
-  assert.equal(computeNativeHorizontalScale({ lineWidth: 0, spacerLineWidth: 200 }), 1);
-  assert.equal(computeNativeHorizontalScale({ lineWidth: 100, spacerLineWidth: 300 }), 1);
-
-  // 3. Maps prefix + pill + trailing text onto snug symmetric pill boxes with exact overhangX.
+test("computeNativePillBoxFrames maps segment widths onto symmetric pill boxes without trailing-text distortion", () => {
   const rows = mapPillsToMeasuredLines(
     "doesn't have an outline @Screenshot\n2026-12-29 alle 01.02.20.png like",
     [
@@ -1378,86 +1309,46 @@ test("computeNativeHorizontalScale and computeNativePillBoxFrames eliminate Andr
     ],
   );
   assert.equal(rows.length, 2);
-  assert.equal(rows[0]!.lineWidth, 253.2);
-  assert.equal(rows[0]!.trailingText, "");
-  assert.equal(rows[1]!.trailingText, " like");
 
   const frames0 = computeNativePillBoxFrames({
     segments: rows[0]!.segments,
-    segmentRects: [
-      { x: 0, width: 180.3 },
-      { x: 180.3, width: 89.2 },
-    ],
-    totalSpacerWidth: 269.5,
-    lineWidth: 253.2,
-    overhangX: 5,
+    segmentWidths: [170, 83.2],
+    overhangX: 4,
   });
   assert.equal(frames0.length, 1);
-  const expectedScale0 = 253.2 / 269.5;
-  assert.ok(Math.abs(frames0[0]!.left - (180.3 * expectedScale0 - 5)) < 0.01);
-  assert.ok(Math.abs(frames0[0]!.width - (89.2 * expectedScale0 + 10)) < 0.01);
+  assert.equal(frames0[0]!.key, "l0-p24");
+  assert.ok(Math.abs(frames0[0]!.left - 166) < 0.001);
+  assert.ok(Math.abs(frames0[0]!.width - 91.2) < 0.001);
 
-  // Trailing text (" like") participates in totalSpacerWidth so pill width scales cleanly without touching "like".
+  // Left-edge pills keep full symmetric overhangX (-4) inside the clip bleed area.
   const frames1 = computeNativePillBoxFrames({
     segments: rows[1]!.segments,
-    segmentRects: [
-      { x: 0, width: 232.3 },
-      { x: 232.3, width: 38.5 },
-    ],
-    totalSpacerWidth: 270.8,
-    lineWidth: 253.2,
-    overhangX: 5,
+    segmentWidths: [214],
+    overhangX: 4,
   });
-  assert.equal(frames1.length, 1);
-  const expectedScale1 = 253.2 / 270.8;
-  assert.ok(Math.abs(frames1[0]!.left - -5) < 0.01);
-  assert.ok(Math.abs(frames1[0]!.width - (232.3 * expectedScale1 + 10)) < 0.01);
+  assert.deepEqual(frames1, [{ key: "l1-p0", left: -4, width: 222 }]);
 
-  // 4. Sent-message edge clamping keeps line-start left borders at x >= 0 and right borders inside maxRight.
-  const clampedStart = computeNativePillBoxFrames({
-    segments: [{ kind: "pill", text: "@1000063101.jpg", key: "l5-p0" }],
-    segmentRects: [{ x: 0, width: 140 }],
-    totalSpacerWidth: 140,
-    lineWidth: 140,
-    overhangX: 5,
-    clampLeftZero: true,
-    maxRight: 300,
-  });
-  assert.equal(clampedStart.length, 1);
-  assert.equal(clampedStart[0]!.left, 0);
-  assert.equal(clampedStart[0]!.width, 145);
-
+  // Right-edge clamp keeps right border inside bleed bounds without affecting left overhang.
   const clampedEnd = computeNativePillBoxFrames({
     segments: [
       { kind: "text", text: "see ", key: "l0-t0" },
       { kind: "pill", text: "@very-long.png", key: "l0-p4" },
     ],
-    segmentRects: [
-      { x: 0, width: 40 },
-      { x: 40, width: 258 },
-    ],
-    totalSpacerWidth: 298,
-    lineWidth: 298,
-    overhangX: 5,
-    clampLeftZero: true,
-    maxRight: 300,
+    segmentWidths: [40, 260],
+    overhangX: 4,
+    maxRight: 302,
   });
-  assert.equal(clampedEnd.length, 1);
-  assert.equal(clampedEnd[0]!.left, 35);
-  assert.equal(clampedEnd[0]!.width, 265);
+  assert.deepEqual(clampedEnd, [{ key: "l0-p4", left: 36, width: 266 }]);
 
-  // 5. Composer asymmetric right overhang extends right edge without shifting left edge.
-  const asymmetric = computeNativePillBoxFrames({
-    segments: [{ kind: "pill", text: "@1000063121.jpg", key: "l2-p0" }],
-    segmentRects: [{ x: 0, width: 140 }],
-    totalSpacerWidth: 140,
-    lineWidth: 140,
-    overhangX: 5,
-    overhangRight: 6,
-  });
-  assert.equal(asymmetric.length, 1);
-  assert.equal(asymmetric[0]!.left, -5);
-  assert.equal(asymmetric[0]!.width, 151);
+  // Missing segment width returns empty so caller falls back to last stable frames cleanly.
+  assert.deepEqual(
+    computeNativePillBoxFrames({
+      segments: rows[0]!.segments,
+      segmentWidths: [170, undefined],
+      overhangX: 4,
+    }),
+    [],
+  );
 });
 
 test("extractPromptTextAttachments recovers Paseo 0.23 single-newline quotes and multi-block attachments", () => {
@@ -1492,23 +1383,24 @@ test("extractPromptTextAttachments recovers Paseo 0.23 single-newline quotes and
   assert.equal(mixed[2]?.text, "Path reference (folder): /tmp/demo");
 });
 
-test("stepAndroidFontScaleCalibration converges in 1 step on cold-start 8-vs-9-line mismatch and stays bounded", () => {
-  // 1. Exact Xiaomi cold-start scenario: EditText has 8 lines (162dp), measureText wrapped into 9 lines (194.7dp).
+test("stepAndroidFontScaleCalibration converges in 1 step on PasteInput 14sp vs 15sp mismatch and stays bounded", () => {
+  // 1. Android Fabric PasteInput (14sp default) vs baseStyle fontSize=15: tries 14/15 first and locks in 1 step.
   const s0 = createInitialAndroidFontScaleCalibration(1);
   const s1 = stepAndroidFontScaleCalibration({
     state: s0,
-    editLayoutHeight: 162.0,
-    measuredContentHeight: 194.7,
-    measuredLineCount: 9,
+    editLayoutHeight: 184.92,
+    measuredContentHeight: 213.85,
+    measuredLineCount: 11,
+    baseFontSize: 15,
   });
   assert.equal(s1.converged, false);
-  assert.ok(Math.abs(s1.scale - 162.0 / (8 * (194.7 / 9))) < 0.001);
-  // Next layout at calibrated scale wraps into 8 lines with matching 162.0dp height -> converges immediately.
+  assert.ok(Math.abs(s1.scale - 14 / 15) < 0.0005);
   const s2 = stepAndroidFontScaleCalibration({
     state: s1,
-    editLayoutHeight: 162.0,
-    measuredContentHeight: 162.0,
-    measuredLineCount: 8,
+    editLayoutHeight: 184.92,
+    measuredContentHeight: 184.92,
+    measuredLineCount: 10,
+    baseFontSize: 15,
   });
   assert.equal(s2.converged, true);
   assert.equal(s2.scale, s1.scale);
@@ -1519,11 +1411,12 @@ test("stepAndroidFontScaleCalibration converges in 1 step on cold-start 8-vs-9-l
     editLayoutHeight: 80.0,
     measuredContentHeight: 80.5,
     measuredLineCount: 4,
+    baseFontSize: 15,
   });
   assert.equal(pixel.converged, true);
   assert.equal(pixel.scale, 1);
 
-  // 3. Same line-count mismatch (2 lines: 40.5dp vs 43.3dp) steps directly to exact ratio.
+  // 3. Same line-count mismatch without baseFontSize override steps directly to ratio.
   const twoLine = stepAndroidFontScaleCalibration({
     state: createInitialAndroidFontScaleCalibration(1),
     editLayoutHeight: 40.5,
@@ -1536,7 +1429,6 @@ test("stepAndroidFontScaleCalibration converges in 1 step on cold-start 8-vs-9-l
   // 4. Quantized integer-px staircase terminates within max attempts and picks the best seen scale.
   let st = createInitialAndroidFontScaleCalibration(1);
   for (let i = 0; i < 10 && !st.converged; i += 1) {
-    // Simulated quantized layout where 0.94 gives 164dp (closest to 162dp) and 0.90 gives 155dp.
     const simHeight = st.scale >= 0.92 ? 164.0 : 155.0;
     st = stepAndroidFontScaleCalibration({
       state: st,

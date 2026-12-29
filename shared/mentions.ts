@@ -1661,12 +1661,6 @@ export interface LinePillRow {
   descender?: number;
   capHeight?: number;
   segments: LinePillSegment[];
-  trailingText: string;
-}
-
-export interface MeasuredSegmentRect {
-  x: number;
-  width: number;
 }
 
 export interface PillBoxFrame {
@@ -1676,77 +1670,40 @@ export interface PillBoxFrame {
 }
 
 /**
- * Calibrates single-line spacer `<Text>` horizontal widths against `onTextLayout`'s real line
- * width (`layout.getLineWidth` / `getLineMax`), eliminating Android BoringLayout/fontScale/Unistyles
- * width drift so pill borders hug their text symmetrically on both sides.
- */
-export function computeNativeHorizontalScale(input: {
-  lineWidth: number;
-  spacerLineWidth: number;
-}): number {
-  if (
-    !Number.isFinite(input.lineWidth) ||
-    !Number.isFinite(input.spacerLineWidth) ||
-    input.lineWidth <= 0 ||
-    input.spacerLineWidth <= 0
-  ) {
-    return 1;
-  }
-  const ratio = input.lineWidth / input.spacerLineWidth;
-  if (ratio < 0.7 || ratio > 1.25) {
-    return 1;
-  }
-  return ratio;
-}
-
-/**
- * Maps measured spacer segment rects onto calibrated pill box `{ left, width }` frames with
- * exact horizontal padding (`overhangX` / optional `overhangRight`) and zero text-width bloat.
+ * Maps measured segment widths onto symmetric pill box `{ left, width }` frames with exact
+ * horizontal overhang (`overhangX`) and optional right-edge clamp inside the clip bleed area.
  */
 export function computeNativePillBoxFrames(input: {
   segments: readonly LinePillSegment[];
-  segmentRects: readonly (MeasuredSegmentRect | undefined)[];
-  totalSpacerWidth: number;
-  lineWidth: number;
+  segmentWidths: readonly (number | undefined)[];
   overhangX: number;
-  overhangRight?: number;
-  clampLeftZero?: boolean;
+  minLeft?: number;
   maxRight?: number;
 }): PillBoxFrame[] {
-  const {
-    segments,
-    segmentRects,
-    totalSpacerWidth,
-    lineWidth,
-    overhangX,
-    overhangRight,
-    clampLeftZero,
-    maxRight,
-  } = input;
-  const rightOverhang =
-    typeof overhangRight === "number" && Number.isFinite(overhangRight) ? overhangRight : overhangX;
-  const scaleX = computeNativeHorizontalScale({
-    lineWidth,
-    spacerLineWidth: totalSpacerWidth,
-  });
-  const hasMaxRight = typeof maxRight === "number" && Number.isFinite(maxRight) && maxRight > 0;
+  const { segments, segmentWidths, overhangX, minLeft, maxRight } = input;
+  const hasMinLeft = typeof minLeft === "number" && Number.isFinite(minLeft);
+  const hasMaxRight = typeof maxRight === "number" && Number.isFinite(maxRight);
   const frames: PillBoxFrame[] = [];
+  let cursorX = 0;
+
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i]!;
-    if (seg.kind !== "pill") continue;
-    const rect = segmentRects[i];
-    if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.width) || rect.width <= 0) {
-      continue;
+    const w = segmentWidths[i];
+    if (typeof w !== "number" || !Number.isFinite(w) || w < 0) {
+      return [];
     }
-    const rawLeft = rect.x * scaleX - overhangX;
-    const rawRight = (rect.x + rect.width) * scaleX + rightOverhang;
-    const left = clampLeftZero ? Math.max(0, rawLeft) : rawLeft;
-    const right = hasMaxRight ? Math.min(maxRight, rawRight) : rawRight;
-    frames.push({
-      key: seg.key,
-      left,
-      width: Math.max(4, right - left),
-    });
+    if (seg.kind === "pill" && w > 0) {
+      const rawLeft = cursorX - overhangX;
+      const rawRight = cursorX + w + overhangX;
+      const left = hasMinLeft ? Math.max(minLeft, rawLeft) : rawLeft;
+      const right = hasMaxRight ? Math.min(maxRight, rawRight) : rawRight;
+      frames.push({
+        key: seg.key,
+        left,
+        width: Math.max(4, right - left),
+      });
+    }
+    cursorX += w;
   }
   return frames;
 }
@@ -1760,6 +1717,8 @@ export interface AndroidFontScaleCalibrationState {
   bestScale: number;
   bestRelErr: number;
 }
+
+const ANDROID_DEFAULT_EDITTEXT_FONT_SIZE = 14;
 
 export function createInitialAndroidFontScaleCalibration(
   initialScale = 1,
@@ -1782,15 +1741,16 @@ export function createInitialAndroidFontScaleCalibration(
 /**
  * Self-calibrates Android `<Text>` `fontSize` against `PasteInputEditText`'s true `DynamicLayout`
  * height (`onContentSizeChange`) so wrapped line breaks, horizontal widths, and vertical pitches
- * match 1:1 even when OEM/Android 14+ font scaling differs between `EditText` and `<Text>`.
+ * match 1:1 even when Fabric `PasteInputEditText` defaults to 14sp or OEM font scaling differs.
  */
 export function stepAndroidFontScaleCalibration(input: {
   state: AndroidFontScaleCalibrationState;
   editLayoutHeight: number;
   measuredContentHeight: number;
   measuredLineCount: number;
+  baseFontSize?: number;
 }): AndroidFontScaleCalibrationState {
-  const { state, editLayoutHeight, measuredContentHeight, measuredLineCount } = input;
+  const { state, editLayoutHeight, measuredContentHeight, measuredLineCount, baseFontSize } = input;
   if (
     state.converged ||
     !Number.isFinite(editLayoutHeight) ||
@@ -1808,7 +1768,7 @@ export function stepAndroidFontScaleCalibration(input: {
   const bestScale = relErr < state.bestRelErr ? state.scale : state.bestScale;
   const bestRelErr = relErr < state.bestRelErr ? relErr : state.bestRelErr;
 
-  if (relErr <= 0.018) {
+  if (relErr <= 0.012) {
     return {
       ...state,
       bestScale,
@@ -1833,7 +1793,7 @@ export function stepAndroidFontScaleCalibration(input: {
   if (ratio < 1) {
     const nextHi = Math.min(state.hi, state.scale);
     const nextLo = state.lo;
-    if (nextHi - nextLo < 0.008) {
+    if (nextHi - nextLo < 0.006) {
       return {
         ...state,
         scale: bestScale,
@@ -1845,7 +1805,22 @@ export function stepAndroidFontScaleCalibration(input: {
       };
     }
     let candidate = (nextLo + nextHi) / 2;
-    if (ratio >= 0.86) {
+    // PasteTextInput on Android Fabric often renders at ViewDefaults.FONT_SIZE_SP (14sp) even when
+    // style.fontSize is larger (e.g. 15sp): test 14/baseFontSize first for 1-step convergence.
+    const defaultEditTextScale =
+      state.attempts === 0 &&
+      typeof baseFontSize === "number" &&
+      Number.isFinite(baseFontSize) &&
+      baseFontSize > ANDROID_DEFAULT_EDITTEXT_FONT_SIZE
+        ? ANDROID_DEFAULT_EDITTEXT_FONT_SIZE / baseFontSize
+        : null;
+    if (
+      defaultEditTextScale !== null &&
+      defaultEditTextScale >= nextLo + 0.002 &&
+      defaultEditTextScale <= nextHi - 0.002
+    ) {
+      candidate = defaultEditTextScale;
+    } else if (ratio >= 0.86) {
       candidate = state.scale * ratio;
     } else if (measuredLineCount > 1 && perLine > 0) {
       for (let targetLines = measuredLineCount - 1; targetLines >= 1; targetLines -= 1) {
@@ -1870,7 +1845,7 @@ export function stepAndroidFontScaleCalibration(input: {
 
   const nextLo = Math.max(state.lo, state.scale);
   const nextHi = state.hi;
-  if (nextHi - nextLo < 0.008) {
+  if (nextHi - nextLo < 0.006) {
     return {
       ...state,
       scale: bestScale,
@@ -1939,8 +1914,8 @@ export function computeNativeVerticalScale(input: {
 
 /**
  * Computes exact pill row top & box height for native mobile overlays. On Android, centers
- * symmetrically around `[baseline - capHeight, baseline]` while clearing descenders (`p`/`g`) and
- * keeping a clean inter-line gap so wrapped pills never collide or hug the top of glyphs.
+ * optically around `[baseline - capHeight, baseline]` while clearing descenders (`p`/`g`) and
+ * keeping a crisp inter-line gap so stacked pills never collide.
  */
 export function computeNativePillRowMetrics(input: {
   lineY: number;
@@ -1981,9 +1956,9 @@ export function computeNativePillRowMetrics(input: {
     const capTopInLine = baselineInLine - scaledCap;
     const descNeed =
       descender > 0 ? Math.min(descender * scaleY, scaledCap * 0.28) : scaledCap * 0.26;
-    const maxBoxHeight = Math.max(scaledCap + descNeed + 2, scaledHeight - 1.2);
-    const desiredBottomPad = descNeed + 1.2;
-    const desiredTopPad = desiredBottomPad;
+    const maxBoxHeight = Math.max(scaledCap + descNeed + 2, scaledHeight - 1.1);
+    const desiredBottomPad = descNeed + 1.1;
+    const desiredTopPad = Math.max(2.0, desiredBottomPad - 0.8);
     const unclampedHeight = scaledCap + desiredTopPad + desiredBottomPad;
     let topPad: number;
     let bottomPad: number;
@@ -1991,11 +1966,9 @@ export function computeNativePillRowMetrics(input: {
       topPad = desiredTopPad;
       bottomPad = desiredBottomPad;
     } else {
-      bottomPad = Math.min(
-        desiredBottomPad,
-        Math.max(descNeed + 0.8, (maxBoxHeight - scaledCap) * 0.56),
-      );
-      topPad = Math.max(2, maxBoxHeight - scaledCap - bottomPad);
+      const slack = Math.max(0, maxBoxHeight - scaledCap);
+      bottomPad = Math.min(desiredBottomPad, Math.max(descNeed + 0.65, slack * 0.6));
+      topPad = Math.max(1.6, slack - bottomPad);
     }
     const boxHeight = scaledCap + topPad + bottomPad;
     return {
@@ -2136,8 +2109,11 @@ export function mapPillsToMeasuredLines(
       }
     } else {
       // Android StaticLayout strips `\n` (and occasionally a soft-wrap space) between lines.
+      // Scan forward up to 64 chars (for multi-char lines) so rapid typing or paste before the
+      // next onTextLayout never drops downstream pills.
       let matchedPos = -1;
-      const maxScan = Math.min(text.length, cursor + 3);
+      const scanWindow = strippedLine.length >= 3 ? 64 : 3;
+      const maxScan = Math.min(text.length, cursor + scanWindow);
       for (let probe = cursor; probe <= maxScan; probe += 1) {
         if (text.startsWith(strippedLine, probe)) {
           matchedPos = probe;
@@ -2226,9 +2202,6 @@ export function mapPillsToMeasuredLines(
     }
 
     if (hasPillOnLine) {
-      const endedWithNewline = /[\r\n]$/.test(rawLineText);
-      const rawTrailing = localCursor < lineText.length ? lineText.slice(localCursor) : "";
-      const trailingText = endedWithNewline ? rawTrailing.replace(/[ \t]+$/, "") : rawTrailing;
       rows.push({
         lineIndex,
         lineX: Number.isFinite(line.x) ? line.x : 0,
@@ -2245,7 +2218,6 @@ export function mapPillsToMeasuredLines(
           ? { capHeight: line.capHeight }
           : {}),
         segments,
-        trailingText,
       });
     }
   }
@@ -2793,46 +2765,10 @@ export function stripQuotesFromKnownPills(input: {
   };
 }
 
-/**
- * 1-to-1 wide space (EM SPACE) substituted strictly for ASCII spaces immediately adjacent to pills
- * on native mobile so rounded pill borders have Mac-like outer breathing room without shifting
- * string lengths, cursor offsets, or canonical submitted text.
- */
-export const NATIVE_PILL_SPACE = "\u2003";
+// Strips legacy EN/EM spaces left over from older Attachly drafts so text stays canonical ASCII.
 const NATIVE_PILL_SPACE_RE = /[\u2002\u2003]/g;
 
 export function stripNativePillSpaces(text: string): string {
   if (!text || (!text.includes("\u2003") && !text.includes("\u2002"))) return text;
   return text.replace(NATIVE_PILL_SPACE_RE, " ");
-}
-
-export function formatNativePillSpaces(
-  text: string,
-  pills: readonly Pick<PillRange, "start" | "end">[],
-): string {
-  if (!text || pills.length === 0) return stripNativePillSpaces(text);
-  const canonical = stripNativePillSpaces(text);
-  const chars = Array.from(canonical);
-  // Keep 1-to-1 UTF-16 code unit indexing by mutating only BMP space characters via slice assembly.
-  const widenPositions = new Set<number>();
-  for (const pill of pills) {
-    if (pill.start > 0 && canonical[pill.start - 1] === " ") {
-      widenPositions.add(pill.start - 1);
-    }
-    if (pill.end < canonical.length && canonical[pill.end] === " ") {
-      widenPositions.add(pill.end);
-    }
-  }
-  if (widenPositions.size === 0) return canonical;
-  void chars;
-  let out = "";
-  let prev = 0;
-  const sorted = Array.from(widenPositions).sort((a, b) => a - b);
-  for (const pos of sorted) {
-    if (pos > prev) out += canonical.slice(prev, pos);
-    out += NATIVE_PILL_SPACE;
-    prev = pos + 1;
-  }
-  if (prev < canonical.length) out += canonical.slice(prev);
-  return out;
 }
