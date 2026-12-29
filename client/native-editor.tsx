@@ -30,12 +30,15 @@ import {
   computeNativePillBoxFrames,
   computeNativePillRowMetrics,
   computeNativeVerticalScale,
+  createInitialAndroidFontScaleCalibration,
   detectThemeModeFromForeground,
   findPillRanges,
   formatNativePillSpaces,
   mapPillsToMeasuredLines,
+  stepAndroidFontScaleCalibration,
   stripNativePillSpaces,
   stripQuotesFromKnownPills,
+  type AndroidFontScaleCalibrationState,
   type LinePillRow,
   type MeasuredSegmentRect,
   type MeasuredTextLine,
@@ -93,11 +96,13 @@ const CLIP_BLEED_X = 8;
 const CLIP_BLEED_Y = 6;
 // Net vertical clearance inside Paseo's native `MessagePreview` (`overflow: "scroll"`) so top-line
 // and last-line pill borders never get sliced flat at the preview clip edge.
-const MESSAGE_TOP_CLEARANCE = 2;
+const MESSAGE_TOP_CLEARANCE = 4;
 const MESSAGE_BOTTOM_CLEARANCE = 4;
 // 1dp border + 4dp horizontal inner padding on each side; stays strictly inside CLIP_BLEED_X.
 const PILL_OVERHANG_X = 5;
 const IS_ANDROID = Platform.OS === "android";
+// Session-scoped Android font-scale calibration shared across composers for the same typography config.
+const ANDROID_FONT_SCALE_CACHE = new Map<string, number>();
 
 const MESSAGE_SPACER_RESET_STYLE: TextStyle = {
   color: INVISIBLE_NATIVE_TEXT_COLOR,
@@ -496,10 +501,55 @@ export const AttachlyNativeComposerInput = forwardRef<
     width: 0,
   });
   const [editContentHeight, setEditContentHeight] = useState<number>(0);
+  const [editContentWidth, setEditContentWidth] = useState<number>(0);
+  const [probeLineHeight, setProbeLineHeight] = useState<number>(0);
   const lastStableScaleRef = useRef<number>(1);
   // Tracks pills already rendered on screen so tapping right after a pill still deletes it atomically.
   const renderedPillKeysRef = useRef<Set<string>>(new Set());
-  const [measuredLines, setMeasuredLines] = useState<readonly MeasuredTextLine[]>([]);
+  const [measuredSnapshot, setMeasuredSnapshot] = useState<{
+    text: string;
+    fontSize: number;
+    lines: readonly MeasuredTextLine[];
+    extraBottomPad: number;
+  }>({ text: "", fontSize: 0, lines: [], extraBottomPad: 0 });
+  const measuredLines = measuredSnapshot.lines;
+
+  const baseTypographyInfo = useMemo(() => {
+    const flat = StyleSheet.flatten(style) ?? {};
+    const typography = extractTypographyStyle(flat);
+    const baseFontSize =
+      typeof typography.fontSize === "number" &&
+      Number.isFinite(typography.fontSize) &&
+      typography.fontSize > 0
+        ? typography.fontSize
+        : 14;
+    const fontConfigKey = `${baseFontSize}:${String(typography.fontFamily ?? "")}:${String(allowFontScaling ?? "")}:${String(maxFontSizeMultiplier ?? "")}`;
+    return { flat, typography, baseFontSize, fontConfigKey };
+  }, [allowFontScaling, maxFontSizeMultiplier, style]);
+
+  const [fontCalState, setFontCalState] = useState<AndroidFontScaleCalibrationState>(() => {
+    if (!IS_ANDROID) {
+      return { ...createInitialAndroidFontScaleCalibration(1), converged: true };
+    }
+    const cached = ANDROID_FONT_SCALE_CACHE.get(baseTypographyInfo.fontConfigKey);
+    if (cached !== undefined) {
+      return { ...createInitialAndroidFontScaleCalibration(cached), converged: true };
+    }
+    return createInitialAndroidFontScaleCalibration(1);
+  });
+  const fontConfigKeyRef = useRef<string>(baseTypographyInfo.fontConfigKey);
+  useEffect(() => {
+    if (!IS_ANDROID) return;
+    if (fontConfigKeyRef.current === baseTypographyInfo.fontConfigKey) return;
+    fontConfigKeyRef.current = baseTypographyInfo.fontConfigKey;
+    const cached = ANDROID_FONT_SCALE_CACHE.get(baseTypographyInfo.fontConfigKey);
+    setProbeLineHeight(0);
+    setFontCalState(
+      cached !== undefined
+        ? { ...createInitialAndroidFontScaleCalibration(cached), converged: true }
+        : createInitialAndroidFontScaleCalibration(1),
+    );
+  }, [baseTypographyInfo.fontConfigKey]);
   const [messageWidth, setMessageWidth] = useState<number>(0);
 
   const handleMessageWrapperLayout = useCallback((event: LayoutChangeEvent) => {
@@ -725,13 +775,24 @@ export const AttachlyNativeComposerInput = forwardRef<
   const handleContentSizeChange = useCallback(
     (event: NativeSyntheticEvent<TextInputContentSizeChangeEventData>) => {
       const nextH = event?.nativeEvent?.contentSize?.height;
+      const nextW = event?.nativeEvent?.contentSize?.width;
       if (typeof nextH === "number" && Number.isFinite(nextH) && nextH > 0) {
         setEditContentHeight((prev) => (Math.abs(prev - nextH) >= 0.25 ? nextH : prev));
+      }
+      if (typeof nextW === "number" && Number.isFinite(nextW) && nextW > 0) {
+        setEditContentWidth((prev) => (Math.abs(prev - nextW) >= 0.5 ? nextW : prev));
       }
       onContentSizeChangeRef.current?.(event);
     },
     [],
   );
+
+  const handleProbeTextLayout = useCallback((event: NativeSyntheticEvent<TextLayoutEventData>) => {
+    const first = event?.nativeEvent?.lines?.[0];
+    if (first && typeof first.height === "number" && Number.isFinite(first.height) && first.height > 0) {
+      setProbeLineHeight((prev) => (Math.abs(prev - first.height) >= 0.1 ? first.height : prev));
+    }
+  }, []);
 
   const updateInputHeight = useCallback((height: unknown) => {
     if (typeof height === "number" && Number.isFinite(height) && height > 0) {
@@ -773,17 +834,50 @@ export const AttachlyNativeComposerInput = forwardRef<
     [updateInputHeight],
   );
 
+  const effectiveMeasureFontSize = useMemo(() => {
+    if (!IS_ANDROID || Math.abs(fontCalState.scale - 1) <= 0.002) {
+      return baseTypographyInfo.typography.fontSize;
+    }
+    return Math.round(baseTypographyInfo.baseFontSize * fontCalState.scale * 100) / 100;
+  }, [baseTypographyInfo.baseFontSize, baseTypographyInfo.typography.fontSize, fontCalState.scale]);
+
+  const effectiveMeasureFontSizeNum =
+    typeof effectiveMeasureFontSize === "number" && Number.isFinite(effectiveMeasureFontSize)
+      ? effectiveMeasureFontSize
+      : baseTypographyInfo.baseFontSize;
+
+  const displayTextRef = useRef<string>("");
+  const effectiveFontSizeRef = useRef<number>(effectiveMeasureFontSizeNum);
+  effectiveFontSizeRef.current = effectiveMeasureFontSizeNum;
+
   const handleMeasureTextLayout = useCallback(
     (event: NativeSyntheticEvent<TextLayoutEventData>) => {
       const raw = event?.nativeEvent?.lines;
       if (!Array.isArray(raw)) return;
-      // Strip the synthetic trailing `\n\u200B` sentinel line used on Android to force StaticLayout.
-      const trimmed =
-        IS_ANDROID && raw.length > 1 && raw[raw.length - 1]?.text === "\u200B"
-          ? raw.slice(0, -1)
-          : raw;
+      // Strip the synthetic trailing `\n\u200B` sentinel line used on Android to force StaticLayout,
+      // but preserve its extra `bottom - descent` padding so total height matches EditText 1:1.
+      const hasSentinel = IS_ANDROID && raw.length > 1 && raw[raw.length - 1]?.text === "\u200B";
+      const trimmed = hasSentinel ? raw.slice(0, -1) : raw;
+      const sentinelDesc = hasSentinel ? raw[raw.length - 1]?.descender : undefined;
+      const lastRealDesc = trimmed.length > 0 ? trimmed[trimmed.length - 1]?.descender : undefined;
+      const extraBottomPad =
+        typeof sentinelDesc === "number" &&
+        typeof lastRealDesc === "number" &&
+        Number.isFinite(sentinelDesc) &&
+        Number.isFinite(lastRealDesc)
+          ? Math.max(0, sentinelDesc - lastRealDesc)
+          : 0;
       const next = normalizeMeasuredLines(trimmed);
-      setMeasuredLines((prev) => (areMeasuredLinesEqual(prev, next) ? prev : next));
+      const snapText = displayTextRef.current;
+      const snapFont = effectiveFontSizeRef.current;
+      setMeasuredSnapshot((prev) =>
+        prev.text === snapText &&
+        Math.abs(prev.fontSize - snapFont) < 0.01 &&
+        Math.abs(prev.extraBottomPad - extraBottomPad) < 0.25 &&
+        areMeasuredLinesEqual(prev.lines, next)
+          ? prev
+          : { text: snapText, fontSize: snapFont, lines: next, extraBottomPad },
+      );
     },
     [],
   );
@@ -791,6 +885,7 @@ export const AttachlyNativeComposerInput = forwardRef<
   const {
     wrapperStyle,
     adjustedInputStyle,
+    probeTextStyle,
     measureTextStyle,
     spacerTextStyle,
     palette,
@@ -798,7 +893,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     paddingBottom,
     paddingLeft,
   } = useMemo(() => {
-    const flat = StyleSheet.flatten(style) ?? {};
+    const { flat, typography } = baseTypographyInfo;
     const isFullscreen = flat.flex === 1 || flat.height === "100%";
     // Match iOS TextInput's default multiline `paddingTop: 5` and neutralize Android theme EditText padding.
     const defaultTop = Platform.OS === "ios" && multiline ? 5 : 0;
@@ -828,12 +923,26 @@ export const AttachlyNativeComposerInput = forwardRef<
         : {}),
     };
 
-    const typography = extractTypographyStyle(flat);
+    const calibratedTypography: TextStyle = {
+      ...typography,
+      ...(effectiveMeasureFontSize !== undefined ? { fontSize: effectiveMeasureFontSize } : {}),
+    };
+
+    // Match PasteInputEditText's exact layout width (preferring EditText's own layout width when
+    // available and within normal bounds so wrapping matches to the sub-pixel).
+    const resolvedWidth =
+      IS_ANDROID &&
+      editContentWidth > 0 &&
+      inputBox.width > 0 &&
+      Math.abs(editContentWidth - inputBox.width) <= 24
+        ? Math.min(inputBox.width, editContentWidth)
+        : inputBox.width;
+
     const measure: TextStyle = {
       ...MEASURE_TEXT_BASE_STYLE,
-      ...typography,
-      ...(inputBox.width > 0
-        ? { left: inputBox.x, width: inputBox.width, right: undefined }
+      ...calibratedTypography,
+      ...(resolvedWidth > 0
+        ? { left: inputBox.x, width: resolvedWidth, right: undefined }
         : {}),
       paddingTop: 0,
       paddingBottom: 0,
@@ -842,8 +951,21 @@ export const AttachlyNativeComposerInput = forwardRef<
       color: INVISIBLE_NATIVE_TEXT_COLOR,
     };
 
-    const spacer: TextStyle = {
+    const probe: TextStyle = {
+      position: "absolute",
+      top: 0,
+      left: 0,
+      opacity: 0,
       ...typography,
+      paddingTop: 0,
+      paddingBottom: 0,
+      paddingLeft: 0,
+      paddingRight: 0,
+      color: INVISIBLE_NATIVE_TEXT_COLOR,
+    };
+
+    const spacer: TextStyle = {
+      ...calibratedTypography,
       color: INVISIBLE_NATIVE_TEXT_COLOR,
     };
 
@@ -851,6 +973,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     return {
       wrapperStyle: isFullscreen ? FULLSCREEN_WRAPPER_STYLE : COMPACT_WRAPPER_STYLE,
       adjustedInputStyle: [style, explicitPadding],
+      probeTextStyle: probe,
       measureTextStyle: measure,
       spacerTextStyle: spacer,
       palette: NATIVE_PILL_PALETTE[mode],
@@ -858,7 +981,16 @@ export const AttachlyNativeComposerInput = forwardRef<
       paddingBottom: pBottom,
       paddingLeft: pLeft,
     };
-  }, [inputBox.width, inputBox.x, multiline, rest.placeholderTextColor, style]);
+  }, [
+    baseTypographyInfo,
+    editContentWidth,
+    effectiveMeasureFontSize,
+    inputBox.width,
+    inputBox.x,
+    multiline,
+    rest.placeholderTextColor,
+    style,
+  ]);
 
   const pillRanges = useMemo(
     () =>
@@ -875,6 +1007,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     () => formatNativePillSpaces(liveText, pillRanges),
     [liveText, pillRanges],
   );
+  displayTextRef.current = displayText;
 
   // Keep native EditText boundary spaces widened around pills (e.g. synced Mac drafts or newly typed spaces)
   // without ever firing during normal word typing away from pill edges.
@@ -888,20 +1021,114 @@ export const AttachlyNativeComposerInput = forwardRef<
 
   useEffect(() => {
     if (!hasPills && measuredLines.length > 0) {
-      setMeasuredLines([]);
+      setMeasuredSnapshot({ text: "", fontSize: 0, lines: [], extraBottomPad: 0 });
     }
   }, [hasPills, measuredLines.length]);
 
   const measuredContentHeight = useMemo(() => {
     if (measuredLines.length === 0) return 0;
     const lastLine = measuredLines[measuredLines.length - 1]!;
-    return lastLine.y + lastLine.height;
-  }, [measuredLines]);
+    return lastLine.y + lastLine.height + measuredSnapshot.extraBottomPad;
+  }, [measuredLines, measuredSnapshot.extraBottomPad]);
 
   const editLayoutHeight =
     IS_ANDROID && editContentHeight > 0
       ? Math.max(0, editContentHeight - paddingTop - paddingBottom)
       : 0;
+
+  // Fast 1-line Android calibration: lock onto exact EditText-vs-<Text> font scale on the very
+  // first single-line character (even before any pill is inserted) and cache across composers.
+  useEffect(() => {
+    if (!IS_ANDROID || fontCalState.converged) return;
+    if (liveText.length === 0 || liveText.includes("\n")) return;
+    if (editLayoutHeight <= 0 || probeLineHeight <= 0) return;
+    if (editLayoutHeight >= probeLineHeight * 1.42) return;
+    const direct = Math.round((editLayoutHeight / probeLineHeight) * 10000) / 10000;
+    if (direct < 0.78 || direct > 1.15) return;
+    ANDROID_FONT_SCALE_CACHE.set(baseTypographyInfo.fontConfigKey, direct);
+    setFontCalState({
+      scale: direct,
+      lo: direct,
+      hi: direct,
+      attempts: 1,
+      converged: true,
+      bestScale: direct,
+      bestRelErr: 0,
+    });
+  }, [
+    baseTypographyInfo.fontConfigKey,
+    editLayoutHeight,
+    fontCalState.converged,
+    liveText,
+    probeLineHeight,
+  ]);
+
+  // Multi-line cold-start Android calibration: converge measureText fontSize against EditText's
+  // actual DynamicLayout height so wrapped line breaks & horizontal widths match 1:1.
+  useEffect(() => {
+    if (!IS_ANDROID || fontCalState.converged || !hasPills) return;
+    if (editLayoutHeight <= 0 || measuredContentHeight <= 0 || measuredLines.length === 0) return;
+    if (
+      measuredSnapshot.text !== displayText ||
+      Math.abs(measuredSnapshot.fontSize - effectiveMeasureFontSizeNum) >= 0.01
+    ) {
+      return;
+    }
+    const next = stepAndroidFontScaleCalibration({
+      state: fontCalState,
+      editLayoutHeight,
+      measuredContentHeight,
+      measuredLineCount: measuredLines.length,
+    });
+    if (next !== fontCalState) {
+      if (next.converged) {
+        ANDROID_FONT_SCALE_CACHE.set(baseTypographyInfo.fontConfigKey, next.scale);
+      }
+      setFontCalState(next);
+    }
+  }, [
+    baseTypographyInfo.fontConfigKey,
+    displayText,
+    editLayoutHeight,
+    effectiveMeasureFontSizeNum,
+    fontCalState,
+    hasPills,
+    measuredContentHeight,
+    measuredLines.length,
+    measuredSnapshot.fontSize,
+    measuredSnapshot.text,
+  ]);
+
+  // Self-heal if a cached/converged calibration shows sustained (>250ms idle) height divergence.
+  useEffect(() => {
+    if (!IS_ANDROID || !fontCalState.converged || !hasPills) return;
+    if (editLayoutHeight <= 0 || measuredContentHeight <= 0 || measuredLines.length === 0) return;
+    if (
+      measuredSnapshot.text !== displayText ||
+      Math.abs(measuredSnapshot.fontSize - effectiveMeasureFontSizeNum) >= 0.01
+    ) {
+      return;
+    }
+    const relErr = Math.abs(editLayoutHeight / measuredContentHeight - 1);
+    if (relErr <= 0.045) return;
+    const timer = setTimeout(() => {
+      ANDROID_FONT_SCALE_CACHE.delete(baseTypographyInfo.fontConfigKey);
+      setFontCalState(createInitialAndroidFontScaleCalibration(fontCalState.scale));
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [
+    baseTypographyInfo.fontConfigKey,
+    displayText,
+    editLayoutHeight,
+    effectiveMeasureFontSizeNum,
+    fontCalState.converged,
+    fontCalState.scale,
+    hasPills,
+    measuredContentHeight,
+    measuredLines.length,
+    measuredSnapshot.fontSize,
+    measuredSnapshot.text,
+  ]);
 
   const verticalScale = useMemo(() => {
     if (!IS_ANDROID) return 1;
@@ -966,11 +1193,24 @@ export const AttachlyNativeComposerInput = forwardRef<
 
   return (
     <View style={wrapperStyle} onLayout={handleWrapperLayout}>
+      {IS_ANDROID && !fontCalState.converged && probeLineHeight <= 0 ? (
+        <Text
+          accessible={false}
+          pointerEvents="none"
+          allowFontScaling={allowFontScaling}
+          maxFontSizeMultiplier={maxFontSizeMultiplier}
+          style={probeTextStyle}
+          onTextLayout={handleProbeTextLayout}
+        >
+          {"Ag"}
+        </Text>
+      ) : null}
       {hasPills ? (
         // Android EditText uses BREAK_STRATEGY_SIMPLE (greedy), whereas <Text> defaults to
         // HIGH_QUALITY (Knuth-Plass balancing) which wraps early at punctuation like `.jpg`;
         // trailing `\n\u200B` forces StaticLayout on 1-line drafts so BoringLayout never inflates width.
         <Text
+          key={IS_ANDROID && !fontCalState.converged ? `cal-${fontCalState.attempts}` : "cal-ready"}
           accessible={false}
           pointerEvents="none"
           allowFontScaling={allowFontScaling}

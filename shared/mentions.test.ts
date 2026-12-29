@@ -23,6 +23,7 @@ import {
   computePillBackspaceDeletion,
   computePillForwardDelete,
   computeQuotePopoverTop,
+  createInitialAndroidFontScaleCalibration,
   detectThemeModeFromForeground,
   diffAttachmentMentions,
   extractPromptTextAttachments,
@@ -45,6 +46,7 @@ import {
   resolveEditingActiveMention,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
+  stepAndroidFontScaleCalibration,
   stripNativePillSpaces,
   stripQuotesFromKnownPills,
 } from "./mentions.ts";
@@ -1223,27 +1225,56 @@ test("computeNativeVerticalScale and computeNativePillRowMetrics eliminate Andro
     0.92,
   );
 
-  // 3. Centers optically on cap-to-descender midpoint on line 10 without overlapping adjacent lines.
-  const line10 = computeNativePillRowMetrics({
-    lineY: 209,
-    lineHeight: 20.9,
-    ascender: 15.0,
-    descender: 5.9,
-    capHeight: 12.0,
-    scaleY: scale,
+  // 3. Extends upper and lower padding symmetrically around [capTop, baseline] across both top
+  //    and middle lines (even when a middle line has no top font padding) without colliding lines.
+  const line0 = computeNativePillRowMetrics({
+    lineY: 0,
+    lineHeight: 21.4,
+    ascender: 15.5,
+    descender: 5.4,
+    capHeight: 12.6,
+    scaleY: 1,
     isAndroid: true,
   });
-  const expectedScaledY = 209 * scale; // 184.0dp (exact EditText line 10 y!)
-  const expectedScaledH = 20.9 * scale; // 18.4dp
-  const expectedBaseline = expectedScaledY + 15.0 * scale;
-  const expectedCapTop = expectedBaseline - 12.0;
-  const expectedGlyphBottom = expectedBaseline + Math.min(5.9 * scale, 12.0 * 0.28);
-  const expectedCenter = (expectedCapTop + expectedGlyphBottom) / 2;
-  assert.equal(line10.explicitBoxHeight, true);
-  assert.ok(line10.height <= expectedScaledH - 0.99);
-  assert.ok(Math.abs(line10.top + line10.height / 2 - expectedCenter) < 0.01);
+  const line5 = computeNativePillRowMetrics({
+    lineY: 107.0,
+    lineHeight: 21.4,
+    ascender: 13.0,
+    descender: 5.4,
+    capHeight: 12.6,
+    scaleY: 1,
+    isAndroid: true,
+  });
+  assert.equal(line0.explicitBoxHeight, true);
+  assert.equal(line5.explicitBoxHeight, true);
+  assert.ok(line0.height <= 21.4 - 1.19);
+  assert.ok(line5.height <= 21.4 - 1.19);
+  // Both L0 and L5 get identical generous upper clearance above cap top (>= 3dp) and clear descenders.
+  const l0CapTop = 0 + 15.5 - 12.6;
+  const l5CapTop = 107.0 + 13.0 - 12.6;
+  const l0TopPad = l0CapTop - line0.top;
+  const l5TopPad = l5CapTop - line5.top;
+  assert.ok(l0TopPad >= 3.0, `expected >= 3dp above caps on L0, got ${l0TopPad}`);
+  assert.ok(Math.abs(l0TopPad - l5TopPad) < 0.01, "L0 and L5 top clearance must match");
+  const l5BottomPad = line5.top + line5.height - (107.0 + 13.0);
+  assert.ok(l5BottomPad >= 12.6 * 0.28 + 0.79, "bottom padding must clear p/g descenders");
 
-  // 4. iOS keeps exact CoreText lineY and lineHeight untouched.
+  // 4. Tall line heights receive exact equal upper and lower extension around caps & baseline.
+  const tallLine = computeNativePillRowMetrics({
+    lineY: 0,
+    lineHeight: 26,
+    ascender: 18,
+    descender: 6,
+    capHeight: 12,
+    scaleY: 1,
+    isAndroid: true,
+  });
+  const tallCapTop = 18 - 12;
+  const tallTopPad = tallCapTop - tallLine.top;
+  const tallBottomPad = tallLine.top + tallLine.height - 18;
+  assert.ok(Math.abs(tallTopPad - tallBottomPad) < 0.01);
+
+  // 5. iOS keeps exact CoreText lineY and lineHeight untouched.
   assert.deepEqual(
     computeNativePillRowMetrics({
       lineY: 60,
@@ -1446,4 +1477,62 @@ test("extractPromptTextAttachments recovers Paseo 0.23 single-newline quotes and
   assert.equal(mixed[0]?.text, "Workspace file: src/a.ts\nLines: 10-20");
   assert.equal(mixed[1]?.text, "Quoted from assistant message (@quote-1):\nFirst para\n\nSecond para");
   assert.equal(mixed[2]?.text, "Path reference (folder): /tmp/demo");
+});
+
+test("stepAndroidFontScaleCalibration converges in 1 step on cold-start 8-vs-9-line mismatch and stays bounded", () => {
+  // 1. Exact Xiaomi cold-start scenario: EditText has 8 lines (162dp), measureText wrapped into 9 lines (194.7dp).
+  const s0 = createInitialAndroidFontScaleCalibration(1);
+  const s1 = stepAndroidFontScaleCalibration({
+    state: s0,
+    editLayoutHeight: 162.0,
+    measuredContentHeight: 194.7,
+    measuredLineCount: 9,
+  });
+  assert.equal(s1.converged, false);
+  assert.ok(Math.abs(s1.scale - 162.0 / (8 * (194.7 / 9))) < 0.001);
+  // Next layout at calibrated scale wraps into 8 lines with matching 162.0dp height -> converges immediately.
+  const s2 = stepAndroidFontScaleCalibration({
+    state: s1,
+    editLayoutHeight: 162.0,
+    measuredContentHeight: 162.0,
+    measuredLineCount: 8,
+  });
+  assert.equal(s2.converged, true);
+  assert.equal(s2.scale, s1.scale);
+
+  // 2. Standard Pixel where EditText and <Text> match 1:1 converges immediately without shifting scale.
+  const pixel = stepAndroidFontScaleCalibration({
+    state: createInitialAndroidFontScaleCalibration(1),
+    editLayoutHeight: 80.0,
+    measuredContentHeight: 80.5,
+    measuredLineCount: 4,
+  });
+  assert.equal(pixel.converged, true);
+  assert.equal(pixel.scale, 1);
+
+  // 3. Same line-count mismatch (2 lines: 40.5dp vs 43.3dp) steps directly to exact ratio.
+  const twoLine = stepAndroidFontScaleCalibration({
+    state: createInitialAndroidFontScaleCalibration(1),
+    editLayoutHeight: 40.5,
+    measuredContentHeight: 43.3,
+    measuredLineCount: 2,
+  });
+  assert.equal(twoLine.converged, false);
+  assert.ok(Math.abs(twoLine.scale - 40.5 / 43.3) < 0.001);
+
+  // 4. Quantized integer-px staircase terminates within max attempts and picks the best seen scale.
+  let st = createInitialAndroidFontScaleCalibration(1);
+  for (let i = 0; i < 10 && !st.converged; i += 1) {
+    // Simulated quantized layout where 0.94 gives 164dp (closest to 162dp) and 0.90 gives 155dp.
+    const simHeight = st.scale >= 0.92 ? 164.0 : 155.0;
+    st = stepAndroidFontScaleCalibration({
+      state: st,
+      editLayoutHeight: 162.0,
+      measuredContentHeight: simHeight,
+      measuredLineCount: 8,
+    });
+  }
+  assert.equal(st.converged, true);
+  assert.ok(st.attempts <= 6);
+  assert.ok(st.scale >= 0.92);
 });

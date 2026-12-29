@@ -1740,6 +1740,164 @@ export function computeNativePillBoxFrames(input: {
   return frames;
 }
 
+export interface AndroidFontScaleCalibrationState {
+  scale: number;
+  lo: number;
+  hi: number;
+  attempts: number;
+  converged: boolean;
+  bestScale: number;
+  bestRelErr: number;
+}
+
+export function createInitialAndroidFontScaleCalibration(
+  initialScale = 1,
+): AndroidFontScaleCalibrationState {
+  const clamped =
+    Number.isFinite(initialScale) && initialScale >= 0.78 && initialScale <= 1.15
+      ? initialScale
+      : 1;
+  return {
+    scale: clamped,
+    lo: 0.78,
+    hi: 1.15,
+    attempts: 0,
+    converged: false,
+    bestScale: clamped,
+    bestRelErr: Number.POSITIVE_INFINITY,
+  };
+}
+
+/**
+ * Self-calibrates Android `<Text>` `fontSize` against `PasteInputEditText`'s true `DynamicLayout`
+ * height (`onContentSizeChange`) so wrapped line breaks, horizontal widths, and vertical pitches
+ * match 1:1 even when OEM/Android 14+ font scaling differs between `EditText` and `<Text>`.
+ */
+export function stepAndroidFontScaleCalibration(input: {
+  state: AndroidFontScaleCalibrationState;
+  editLayoutHeight: number;
+  measuredContentHeight: number;
+  measuredLineCount: number;
+}): AndroidFontScaleCalibrationState {
+  const { state, editLayoutHeight, measuredContentHeight, measuredLineCount } = input;
+  if (
+    state.converged ||
+    !Number.isFinite(editLayoutHeight) ||
+    !Number.isFinite(measuredContentHeight) ||
+    !Number.isFinite(measuredLineCount) ||
+    editLayoutHeight <= 0 ||
+    measuredContentHeight <= 0 ||
+    measuredLineCount <= 0
+  ) {
+    return state;
+  }
+
+  const ratio = editLayoutHeight / measuredContentHeight;
+  const relErr = Math.abs(ratio - 1);
+  const bestScale = relErr < state.bestRelErr ? state.scale : state.bestScale;
+  const bestRelErr = relErr < state.bestRelErr ? relErr : state.bestRelErr;
+
+  if (relErr <= 0.018) {
+    return {
+      ...state,
+      bestScale,
+      bestRelErr,
+      converged: true,
+    };
+  }
+
+  if (state.attempts >= 6) {
+    return {
+      ...state,
+      scale: bestScale,
+      bestScale,
+      bestRelErr,
+      converged: true,
+    };
+  }
+
+  const perLine = measuredContentHeight / measuredLineCount;
+  const round4 = (v: number) => Math.round(v * 10000) / 10000;
+
+  if (ratio < 1) {
+    const nextHi = Math.min(state.hi, state.scale);
+    const nextLo = state.lo;
+    if (nextHi - nextLo < 0.008) {
+      return {
+        ...state,
+        scale: bestScale,
+        lo: nextLo,
+        hi: nextHi,
+        bestScale,
+        bestRelErr,
+        converged: true,
+      };
+    }
+    let candidate = (nextLo + nextHi) / 2;
+    if (ratio >= 0.86) {
+      candidate = state.scale * ratio;
+    } else if (measuredLineCount > 1 && perLine > 0) {
+      for (let targetLines = measuredLineCount - 1; targetLines >= 1; targetLines -= 1) {
+        const est = state.scale * (editLayoutHeight / (targetLines * perLine));
+        if (est >= nextLo + 0.002 && est <= nextHi - 0.002) {
+          candidate = est;
+          break;
+        }
+      }
+    }
+    const clamped = round4(Math.max(nextLo + 0.002, Math.min(nextHi - 0.002, candidate)));
+    return {
+      scale: clamped,
+      lo: nextLo,
+      hi: nextHi,
+      attempts: state.attempts + 1,
+      converged: false,
+      bestScale,
+      bestRelErr,
+    };
+  }
+
+  const nextLo = Math.max(state.lo, state.scale);
+  const nextHi = state.hi;
+  if (nextHi - nextLo < 0.008) {
+    return {
+      ...state,
+      scale: bestScale,
+      lo: nextLo,
+      hi: nextHi,
+      bestScale,
+      bestRelErr,
+      converged: true,
+    };
+  }
+  let candidate = (nextLo + nextHi) / 2;
+  if (ratio <= 1.15) {
+    candidate = state.scale * ratio;
+  } else if (perLine > 0) {
+    for (
+      let targetLines = measuredLineCount + 1;
+      targetLines <= measuredLineCount + 6;
+      targetLines += 1
+    ) {
+      const est = state.scale * (editLayoutHeight / (targetLines * perLine));
+      if (est >= nextLo + 0.002 && est <= nextHi - 0.002) {
+        candidate = est;
+        break;
+      }
+    }
+  }
+  const clamped = round4(Math.max(nextLo + 0.002, Math.min(nextHi - 0.002, candidate)));
+  return {
+    scale: clamped,
+    lo: nextLo,
+    hi: nextHi,
+    attempts: state.attempts + 1,
+    converged: false,
+    bestScale,
+    bestRelErr,
+  };
+}
+
 /**
  * Calibrates Android `<Text>` StaticLayout vertical coordinates against `PasteInputEditText`'s
  * actual `DynamicLayout` height from `onContentSizeChange`, ignoring transient line-count mismatches.
@@ -1769,9 +1927,9 @@ export function computeNativeVerticalScale(input: {
 }
 
 /**
- * Computes exact pill row top & box height for native mobile overlays. On Android, uses measured
- * `ascender`/`descender`/`capHeight` scaled by `scaleY` so pills center optically on glyphs without
- * accumulating per-line StaticLayout-vs-EditText drift or inflating into neighboring lines.
+ * Computes exact pill row top & box height for native mobile overlays. On Android, centers
+ * symmetrically around `[baseline - capHeight, baseline]` while clearing descenders (`p`/`g`) and
+ * keeping a clean inter-line gap so wrapped pills never collide or hug the top of glyphs.
  */
 export function computeNativePillRowMetrics(input: {
   lineY: number;
@@ -1808,15 +1966,29 @@ export function computeNativePillRowMetrics(input: {
 
   if (ascender > 0 && capHeight > 0) {
     const baselineInLine = Math.min(scaledHeight, ascender * scaleY);
-    const capTopInLine = Math.max(0, baselineInLine - capHeight);
-    const descSpan = descender > 0 ? Math.min(descender * scaleY, capHeight * 0.28) : capHeight * 0.25;
-    const glyphBottomInLine = Math.min(scaledHeight, baselineInLine + descSpan);
-    const opticalCenterY = scaledY + (capTopInLine + glyphBottomInLine) / 2;
-    const glyphSpan = Math.max(capHeight, glyphBottomInLine - capTopInLine);
-    const maxNonOverlapping = Math.max(glyphSpan + 2, scaledHeight - 1);
-    const boxHeight = Math.min(maxNonOverlapping, glyphSpan + 4);
+    const scaledCap = capHeight * scaleY;
+    const capTopInLine = baselineInLine - scaledCap;
+    const descNeed =
+      descender > 0 ? Math.min(descender * scaleY, scaledCap * 0.28) : scaledCap * 0.26;
+    const maxBoxHeight = Math.max(scaledCap + descNeed + 2, scaledHeight - 1.2);
+    const desiredBottomPad = descNeed + 1.2;
+    const desiredTopPad = desiredBottomPad;
+    const unclampedHeight = scaledCap + desiredTopPad + desiredBottomPad;
+    let topPad: number;
+    let bottomPad: number;
+    if (unclampedHeight <= maxBoxHeight) {
+      topPad = desiredTopPad;
+      bottomPad = desiredBottomPad;
+    } else {
+      bottomPad = Math.min(
+        desiredBottomPad,
+        Math.max(descNeed + 0.8, (maxBoxHeight - scaledCap) * 0.56),
+      );
+      topPad = Math.max(2, maxBoxHeight - scaledCap - bottomPad);
+    }
+    const boxHeight = scaledCap + topPad + bottomPad;
     return {
-      top: opticalCenterY - boxHeight / 2,
+      top: scaledY + capTopInLine - topPad,
       height: boxHeight,
       explicitBoxHeight: true,
     };
