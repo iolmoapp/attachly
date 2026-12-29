@@ -16,6 +16,8 @@ const QUOTE_BUTTON_POS_STORAGE_KEY = "attachly.quoteButtonPosition.v1";
 const DRAG_TAB_TO_ATTACH_STORAGE_KEY = "attachly.dragTabToAttach.v1";
 const MAX_STORED_ENTRIES = 200;
 const AGENT_ATTACHMENT_CACHE_TTL_MS = 15_000;
+const AGENT_ATTACHMENT_MISS_RETRY_MS = 1_500;
+const AGENT_ATTACHMENT_MAX_MISS_RETRIES = 2;
 const MAX_CACHED_AGENTS = 64;
 
 interface WebStorageLike {
@@ -49,6 +51,7 @@ interface AgentAttachmentsCacheEntry {
   fetchedAt: number;
   inFlight: boolean;
   attemptedKeys: Set<string>;
+  missedKeyAttempts?: Map<string, { count: number; lastAt: number }>;
 }
 
 export interface LiveComposerRegistration {
@@ -502,8 +505,15 @@ export function requestAgentMessageAttachments(
   const existing = cache.get(agentId);
   const now = Date.now();
   const normalizedKey = expectedKey?.trim() || null;
+  const missedKeyAttempts = existing?.missedKeyAttempts ?? new Map<string, { count: number; lastAt: number }>();
+  const priorMiss = normalizedKey ? missedKeyAttempts.get(normalizedKey) : undefined;
   const isUnseenMessage = Boolean(
-    normalizedKey && existing && !existing.attemptedKeys.has(normalizedKey),
+    normalizedKey &&
+      existing &&
+      !existing.attemptedKeys.has(normalizedKey) &&
+      (!priorMiss ||
+        (priorMiss.count < AGENT_ATTACHMENT_MAX_MISS_RETRIES &&
+          now - priorMiss.lastAt >= AGENT_ATTACHMENT_MISS_RETRY_MS)),
   );
   if (
     existing &&
@@ -518,15 +528,13 @@ export function requestAgentMessageAttachments(
   }
 
   const attemptedKeys = existing?.attemptedKeys ?? new Set<string>();
-  if (normalizedKey) {
-    attemptedKeys.add(normalizedKey);
-  }
 
   const entry: AgentAttachmentsCacheEntry = {
     records: existing?.records ?? [],
     fetchedAt: existing?.fetchedAt ?? 0,
     inFlight: true,
     attemptedKeys,
+    missedKeyAttempts,
   };
   cache.set(agentId, entry);
 
@@ -547,9 +555,18 @@ export function requestAgentMessageAttachments(
 
       let quotesChanged = false;
       for (const rec of result.records) {
-        if (rec.messageId) attemptedKeys.add(rec.messageId);
-        if (rec.clientMessageId) attemptedKeys.add(rec.clientMessageId);
-        if (rec.providerMessageId) attemptedKeys.add(rec.providerMessageId);
+        if (rec.messageId) {
+          attemptedKeys.add(rec.messageId);
+          missedKeyAttempts.delete(rec.messageId);
+        }
+        if (rec.clientMessageId) {
+          attemptedKeys.add(rec.clientMessageId);
+          missedKeyAttempts.delete(rec.clientMessageId);
+        }
+        if (rec.providerMessageId) {
+          attemptedKeys.add(rec.providerMessageId);
+          missedKeyAttempts.delete(rec.providerMessageId);
+        }
         for (const att of rec.attachments) {
           const parsed = parseMessageQuoteText(att.text);
           if (!parsed || !att.title.trim()) continue;
@@ -566,6 +583,15 @@ export function requestAgentMessageAttachments(
           }
         }
       }
+      if (normalizedKey && !attemptedKeys.has(normalizedKey)) {
+        const nextCount = (missedKeyAttempts.get(normalizedKey)?.count ?? 0) + 1;
+        if (nextCount >= AGENT_ATTACHMENT_MAX_MISS_RETRIES) {
+          attemptedKeys.add(normalizedKey);
+          missedKeyAttempts.delete(normalizedKey);
+        } else {
+          missedKeyAttempts.set(normalizedKey, { count: nextCount, lastAt: Date.now() });
+        }
+      }
       if (quotesChanged) {
         persistQuotes(state.quotedMessagesByTitle);
       }
@@ -575,6 +601,7 @@ export function requestAgentMessageAttachments(
         fetchedAt: Date.now(),
         inFlight: false,
         attemptedKeys,
+        missedKeyAttempts,
       });
       if (result.records.length > 0 || metaChanged || quotesChanged) {
         emit();
@@ -586,6 +613,7 @@ export function requestAgentMessageAttachments(
         fetchedAt: Date.now(),
         inFlight: false,
         attemptedKeys,
+        missedKeyAttempts,
       });
     });
 }

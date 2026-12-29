@@ -30,6 +30,7 @@ import {
   buildAttachmentMentionItems,
   buildComposerPillLookup,
   buildSentMessagePillLookup,
+  computePillBackspaceDeletion,
   diffAttachmentMentions,
   extractWorkspacePathFromAttachment,
   filterAttachmentMentionItems,
@@ -261,6 +262,7 @@ interface ComposerEditorContextValue {
   activeMention: MentionRange | null;
   lastInsertedPillEndRef: { current: number | null };
   suppressedMentionStartRef?: { current: number | null };
+  placedPillsRef?: { current: Set<string> };
   userInputRef?: { current: string };
   restoredWorkspaceByTitle: ReadonlyMap<string, RestoredWorkspaceDisplayInfo>;
   customAttachmentByTitle: ReadonlyMap<string, CustomTextAttachmentDisplayInfo>;
@@ -271,6 +273,7 @@ interface AnchorAttachmentsContextValue {
   rawAttachments: readonly unknown[];
   lastInsertedPillEndRef: { current: number | null };
   suppressedMentionStartRef: { current: number | null };
+  placedPillsRef: { current: Set<string> };
 }
 
 interface UserMessageContextValue {
@@ -450,6 +453,7 @@ function wrapPromptLanguageWithAttachlyPills(
     getActiveMention?: () => MentionRange | null;
     getPrevSource?: () => string | undefined;
     getSuppressedMentionStart?: () => number | null;
+    placedPillsRef?: { current: Set<string> };
     fallbackQuotedMentions?: boolean;
   },
 ): unknown {
@@ -482,10 +486,23 @@ function wrapPromptLanguageWithAttachlyPills(
                 suppressedStart: options.getSuppressedMentionStart?.() ?? null,
               })
             : null;
-        const ranges = findPillRanges(source, pillLookup, {
-          activeMention: editingActiveMention,
+        const placed = options.placedPillsRef?.current;
+        const allRanges = findPillRanges(source, pillLookup, {
           fallbackQuotedMentions: options.fallbackQuotedMentions,
         });
+        const ranges = editingActiveMention
+          ? allRanges.filter(
+              (range) =>
+                !(range.start < editingActiveMention.end && editingActiveMention.start < range.end) ||
+                Boolean(placed?.has(`${range.start}:${range.rawToken}`)),
+            )
+          : allRanges;
+        if (placed && phase === "editing") {
+          placed.clear();
+          for (const range of ranges) {
+            placed.add(`${range.start}:${range.rawToken}`);
+          }
+        }
         if (ranges.length === 0) return baseTokens;
         const attachlyTokens: PaseoPromptTokenLike[] = ranges.map((range) => ({
           kind: "file",
@@ -1047,6 +1064,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
 
     const lastInsertedPillEndRef = useRef<number | null>(null);
     const suppressedMentionStartRef = useRef<number | null>(null);
+    const placedPillsRef = useRef<Set<string>>(new Set());
     const userInputRef = useRef<string>("");
     const noopSubscribe = useCallback(() => () => {}, []);
     const emptyText = useCallback(() => "", []);
@@ -1113,6 +1131,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         activeMention,
         lastInsertedPillEndRef,
         suppressedMentionStartRef,
+        placedPillsRef,
         userInputRef,
         restoredWorkspaceByTitle,
         customAttachmentByTitle,
@@ -1122,7 +1141,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     );
 
     const anchorCtx = useMemo<AnchorAttachmentsContextValue>(
-      () => ({ rawAttachments, lastInsertedPillEndRef, suppressedMentionStartRef }),
+      () => ({ rawAttachments, lastInsertedPillEndRef, suppressedMentionStartRef, placedPillsRef }),
       [rawAttachments],
     );
 
@@ -1163,10 +1182,12 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const innerRef = useRef<ComposerAutocompleteHandle | null>(null);
     const localLastInsertedPillEndRef = useRef<number | null>(null);
     const localSuppressedMentionStartRef = useRef<number | null>(null);
+    const localPlacedPillsRef = useRef<Set<string>>(new Set());
     const userInputRef = useRef<string>("");
     const lastInsertedPillEndRef = anchorCtx?.lastInsertedPillEndRef ?? localLastInsertedPillEndRef;
     const suppressedMentionStartRef =
       anchorCtx?.suppressedMentionStartRef ?? localSuppressedMentionStartRef;
+    const placedPillsRef = anchorCtx?.placedPillsRef ?? localPlacedPillsRef;
 
     const userInput = useSyncExternalStore(text.subscribe, text.getSnapshot, text.getSnapshot);
     userInputRef.current = userInput;
@@ -1411,9 +1432,58 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
             }
           }
         }
+        if (
+          Platform.OS === "web" &&
+          event.key === "Backspace" &&
+          !event.hasModifier &&
+          pillLookup.size > 0
+        ) {
+          const live = event.input ?? inputRef?.current?.getInputSnapshot?.();
+          if (live && live.selection.start === live.selection.end && live.selection.start > 0) {
+            const allPills = findPillRanges(live.text, pillLookup);
+            const pills = allPills.filter(
+              (pill) =>
+                !activeMention ||
+                !(pill.start < activeMention.end && activeMention.start < pill.end) ||
+                placedPillsRef.current.has(`${pill.start}:${pill.rawToken}`),
+            );
+            const deleted = computePillBackspaceDeletion({
+              text: live.text,
+              cursor: live.selection.start,
+              pills,
+              justInsertedEnd: lastInsertedPillEndRef.current,
+            });
+            if (deleted) {
+              event.preventDefault();
+              lastInsertedPillEndRef.current = null;
+              placedPillsRef.current.clear();
+              if (typeof inputRef?.current?.replaceText === "function") {
+                inputRef.current.replaceText(deleted.text, {
+                  start: deleted.cursor,
+                  end: deleted.cursor,
+                });
+              } else {
+                configuration.setUserInput(deleted.text);
+              }
+              return true;
+            }
+          }
+        }
         return innerRef.current?.onKeyPress(event) ?? false;
       },
-      [applySelection, mentionKey, options, ourVisible, selectedIndex],
+      [
+        activeMention,
+        applySelection,
+        configuration,
+        inputRef,
+        lastInsertedPillEndRef,
+        mentionKey,
+        options,
+        ourVisible,
+        pillLookup,
+        placedPillsRef,
+        selectedIndex,
+      ],
     );
 
     useImperativeHandle(
@@ -1452,6 +1522,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         activeMention,
         lastInsertedPillEndRef,
         suppressedMentionStartRef,
+        placedPillsRef,
         userInputRef,
         restoredWorkspaceByTitle,
         customAttachmentByTitle,
@@ -1462,6 +1533,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         customAttachmentByTitle,
         lastInsertedPillEndRef,
         pillLookup,
+        placedPillsRef,
         restoredWorkspaceByTitle,
         suppressedMentionStartRef,
         text,
@@ -1986,6 +2058,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     activeMentionRef.current = activeMention;
     const userInputSourceRef = editorCtx?.userInputRef;
     const suppressedMentionStartRef = editorCtx?.suppressedMentionStartRef;
+    const localPlacedPillsRef = useRef<Set<string>>(new Set());
+    const placedPillsRef = editorCtx?.placedPillsRef ?? localPlacedPillsRef;
 
     const basePrompt = rest.prompt;
     const pillLookup = editorCtx?.pillLookup;
@@ -1997,6 +2071,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
               getActiveMention: () => activeMentionRef.current,
               getPrevSource: () => userInputSourceRef?.current,
               getSuppressedMentionStart: () => suppressedMentionStartRef?.current ?? null,
+              placedPillsRef,
             })
           : basePrompt,
       // eslint-disable-next-line react-hooks/exhaustive-deps

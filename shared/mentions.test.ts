@@ -14,7 +14,9 @@ import {
   buildPathReferenceAttachment,
   buildSentMessagePillLookup,
   computeAndroidExtendedPaddingTop,
+  computeNativeHorizontalScale,
   computeNativePillBackspaceEdit,
+  computeNativePillBoxFrames,
   computeNativePillRowMetrics,
   computeNativeVerticalScale,
   computePillArrowTarget,
@@ -260,10 +262,10 @@ test("computePillBackspaceDeletion, forward delete, and arrow skipping treat pil
     { text: "Check next", cursor: 6 },
   );
 
-  // 3. Trailing space before another word (not just inserted) lets Backspace remove space first.
-  assert.equal(
+  // 3. Trailing space before another word (even without justInsertedEnd) deletes whole pill + space in one keypress.
+  assert.deepEqual(
     computePillBackspaceDeletion({ text: text1, cursor: flushEnd + 1, pills: pills1 }),
-    null,
+    { text: "Check next", cursor: 6 },
   );
 
   // 4. Trailing space at end of input deletes whole pill + trailing space in one keypress.
@@ -752,15 +754,15 @@ test("computeNativePillBackspaceEdit deletes whole pills atomically from mobile 
     { text: "Check ", cursor: 6 },
   );
 
-  // 3. Backspace on trailing space later (without justInsertedEnd) leaves pill intact.
-  assert.equal(
+  // 3. Backspace on trailing space later (even without justInsertedEnd) deletes whole pill + space atomically.
+  assert.deepEqual(
     computeNativePillBackspaceEdit({
       prevText: prev2,
       nextText: "Check @1000063018.jpg",
       prevPills: pills2,
       justInsertedEnd: null,
     }),
-    null,
+    { text: "Check ", cursor: 6 },
   );
 
   // 4. Backspace inside a quoted pill removes the entire quoted token cleanly.
@@ -1187,11 +1189,27 @@ test("computeNativeVerticalScale and computeNativePillRowMetrics eliminate Andro
   });
   assert.ok(Math.abs(scale - 184 / 209) < 0.0001);
 
-  // 2. Ignores transient 1-frame line-count mismatches (e.g. 1 line vs 2 lines -> 0.44) and keeps prevScale.
+  // 2. Ignores transient line-count mismatches (e.g. 1 vs 2 lines = 0.44, or 4 vs 5 lines = 0.80) and keeps prevScale.
   assert.equal(
     computeNativeVerticalScale({
       editLayoutHeight: 18.4,
       measuredContentHeight: 41.8,
+      prevScale: scale,
+    }),
+    scale,
+  );
+  assert.equal(
+    computeNativeVerticalScale({
+      editLayoutHeight: 80,
+      measuredContentHeight: 100,
+      prevScale: scale,
+    }),
+    scale,
+  );
+  assert.equal(
+    computeNativeVerticalScale({
+      editLayoutHeight: 125,
+      measuredContentHeight: 100,
       prevScale: scale,
     }),
     scale,
@@ -1302,4 +1320,130 @@ test("resolveEditingActiveMention pillifies immediately on autocomplete pick or 
     }),
     existing,
   );
+});
+
+test("computeNativeHorizontalScale and computeNativePillBoxFrames eliminate Android horizontal pill bloat symmetrically", () => {
+  // 1. Calibrates +7.1% spacer overshoot against real onTextLayout lineWidth.
+  const scale = computeNativeHorizontalScale({
+    lineWidth: 270.5,
+    spacerLineWidth: 288.6,
+  });
+  assert.ok(Math.abs(scale - 270.5 / 288.6) < 0.0001);
+
+  // 2. Falls back to 1 on unmeasured or out-of-range ratios.
+  assert.equal(computeNativeHorizontalScale({ lineWidth: 0, spacerLineWidth: 200 }), 1);
+  assert.equal(computeNativeHorizontalScale({ lineWidth: 100, spacerLineWidth: 300 }), 1);
+
+  // 3. Maps prefix + pill + trailing text onto snug symmetric pill boxes with exact overhangX.
+  const rows = mapPillsToMeasuredLines(
+    "doesn't have an outline @Screenshot\n2026-12-29 alle 01.02.20.png like",
+    [
+      { start: 24, end: 35 },
+      { start: 36, end: 64 },
+    ],
+    [
+      { text: "doesn't have an outline @Screenshot\n", x: 0, y: 0, width: 253.2, height: 20 },
+      { text: "2026-12-29 alle 01.02.20.png like", x: 0, y: 20, width: 253.2, height: 20 },
+    ],
+  );
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]!.lineWidth, 253.2);
+  assert.equal(rows[0]!.trailingText, "");
+  assert.equal(rows[1]!.trailingText, " like");
+
+  const frames0 = computeNativePillBoxFrames({
+    segments: rows[0]!.segments,
+    segmentRects: [
+      { x: 0, width: 180.3 },
+      { x: 180.3, width: 89.2 },
+    ],
+    totalSpacerWidth: 269.5,
+    lineWidth: 253.2,
+    overhangX: 5,
+  });
+  assert.equal(frames0.length, 1);
+  const expectedScale0 = 253.2 / 269.5;
+  assert.ok(Math.abs(frames0[0]!.left - (180.3 * expectedScale0 - 5)) < 0.01);
+  assert.ok(Math.abs(frames0[0]!.width - (89.2 * expectedScale0 + 10)) < 0.01);
+
+  // Trailing text (" like") participates in totalSpacerWidth so pill width scales cleanly without touching "like".
+  const frames1 = computeNativePillBoxFrames({
+    segments: rows[1]!.segments,
+    segmentRects: [
+      { x: 0, width: 232.3 },
+      { x: 232.3, width: 38.5 },
+    ],
+    totalSpacerWidth: 270.8,
+    lineWidth: 253.2,
+    overhangX: 5,
+  });
+  assert.equal(frames1.length, 1);
+  const expectedScale1 = 253.2 / 270.8;
+  assert.ok(Math.abs(frames1[0]!.left - -5) < 0.01);
+  assert.ok(Math.abs(frames1[0]!.width - (232.3 * expectedScale1 + 10)) < 0.01);
+
+  // 4. Sent-message edge clamping keeps line-start left borders at x >= 0 and right borders inside maxRight.
+  const clampedStart = computeNativePillBoxFrames({
+    segments: [{ kind: "pill", text: "@1000063101.jpg", key: "l5-p0" }],
+    segmentRects: [{ x: 0, width: 140 }],
+    totalSpacerWidth: 140,
+    lineWidth: 140,
+    overhangX: 5,
+    clampLeftZero: true,
+    maxRight: 300,
+  });
+  assert.equal(clampedStart.length, 1);
+  assert.equal(clampedStart[0]!.left, 0);
+  assert.equal(clampedStart[0]!.width, 145);
+
+  const clampedEnd = computeNativePillBoxFrames({
+    segments: [
+      { kind: "text", text: "see ", key: "l0-t0" },
+      { kind: "pill", text: "@very-long.png", key: "l0-p4" },
+    ],
+    segmentRects: [
+      { x: 0, width: 40 },
+      { x: 40, width: 258 },
+    ],
+    totalSpacerWidth: 298,
+    lineWidth: 298,
+    overhangX: 5,
+    clampLeftZero: true,
+    maxRight: 300,
+  });
+  assert.equal(clampedEnd.length, 1);
+  assert.equal(clampedEnd[0]!.left, 35);
+  assert.equal(clampedEnd[0]!.width, 265);
+});
+
+test("extractPromptTextAttachments recovers Paseo 0.23 single-newline quotes and multi-block attachments", () => {
+  // Verbatim Paseo 0.23.0 single-newline quote format from paseo.db.
+  const singleNlQuote = extractPromptTextAttachments(
+    "and both on mobile and pc clicking the backspace after the pill should delete it entirely!",
+    "and both on mobile and pc clicking the backspace after the pill should delete it entirely!\nQuoted from assistant message (@quote-1):\ns and pad",
+  );
+  assert.equal(singleNlQuote.length, 1);
+  assert.equal(singleNlQuote[0]?.title, "Quote #1 · s and pad");
+  assert.equal(singleNlQuote[0]?.text, "Quoted from assistant message (@quote-1):\ns and pad");
+
+  // Multi-line quoted body separated by single newline from displayText.
+  const multiLineQuote = extractPromptTextAttachments(
+    "it looks good after the message has been sent tho @1000063103.jpg",
+    "it looks good after the message has been sent tho @1000063103.jpg\nQuoted from user message (@quote-1):\nLine 1\n@1000063101.jpg\nLine 3",
+  );
+  assert.equal(multiLineQuote.length, 1);
+  assert.equal(
+    multiLineQuote[0]?.text,
+    "Quoted from user message (@quote-1):\nLine 1\n@1000063101.jpg\nLine 3",
+  );
+
+  // Multiple attachment blocks separated by single newlines AND legacy double newlines.
+  const mixed = extractPromptTextAttachments(
+    "Check both",
+    "Check both\nWorkspace file: src/a.ts\nLines: 10-20\nQuoted from assistant message (@quote-1):\nFirst para\n\nSecond para\n\nPath reference (folder): /tmp/demo",
+  );
+  assert.equal(mixed.length, 3);
+  assert.equal(mixed[0]?.text, "Workspace file: src/a.ts\nLines: 10-20");
+  assert.equal(mixed[1]?.text, "Quoted from assistant message (@quote-1):\nFirst para\n\nSecond para");
+  assert.equal(mixed[2]?.text, "Path reference (folder): /tmp/demo");
 });

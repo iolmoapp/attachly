@@ -132,7 +132,7 @@ const PASEO_TAB_REF_RE =
 const LEADING_CHAT_HISTORY_SUMMARY_RE =
   /^(?:\s*<chat-history-summary>[\s\S]*?<\/chat-history-summary>\s*)+/;
 const PROMPT_ATTACHMENT_BOUNDARY_RE =
-  /(?:^|\n\n)(?=Workspace file: |Path reference \((?:app|folder|file|item)\): |Paseo (?:agent|terminal|browser|workspace|commit) reference:\n|Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
+  /(?:^|\n{1,2})(?=Workspace file: |Path reference \((?:app|folder|file|item)\): |Paseo (?:agent|terminal|browser|workspace|commit) reference:\n|Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
 const MAX_QUOTE_TITLE_LENGTH = 28;
 const MAC_PACKAGE_EXT_RE =
   /\.(?:app|bundle|framework|pkg|prefpane|xcodeproj|xcworkspace|rtfd|pages|numbers|key|plugin|kext|qlgenerator|saver|xpc|playground|wdgt)$/i;
@@ -636,29 +636,29 @@ function parseSinglePromptAttachmentBlock(block: string): WireTextAttachment | n
 }
 
 /**
- * Parses Paseo's `\n\n`-delimited text attachment blocks (workspace files/folders and message quotes)
+ * Parses Paseo's `\n`- or `\n\n`-delimited text attachment blocks (workspace files/folders and message quotes)
  * from a prompt suffix while preserving multi-paragraph quote bodies containing internal blank lines.
  */
 export function parsePromptTextAttachmentSuffix(suffix: string): WireTextAttachment[] {
   const trimmed = suffix.trim();
   if (!trimmed) return [];
 
-  const starts: number[] = [];
+  const boundaries: Array<{ matchIndex: number; blockStart: number }> = [];
   PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = PROMPT_ATTACHMENT_BOUNDARY_RE.exec(trimmed)) !== null) {
     const blockStart = match.index + match[0].length;
-    starts.push(blockStart);
+    boundaries.push({ matchIndex: match.index, blockStart });
     PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = blockStart + 1;
   }
-  if (starts.length === 0 || starts[0] !== 0) {
+  if (boundaries.length === 0 || boundaries[0]!.blockStart !== 0) {
     return [];
   }
 
   const attachments: WireTextAttachment[] = [];
-  for (let i = 0; i < starts.length; i += 1) {
-    const start = starts[i]!;
-    const end = i + 1 < starts.length ? starts[i + 1]! - 2 : trimmed.length;
+  for (let i = 0; i < boundaries.length; i += 1) {
+    const start = boundaries[i]!.blockStart;
+    const end = i + 1 < boundaries.length ? boundaries[i + 1]!.matchIndex : trimmed.length;
     const rawBlock = trimmed.slice(start, end).trim();
     const parsed = parseSinglePromptAttachmentBlock(rawBlock);
     if (!parsed) return [];
@@ -684,9 +684,11 @@ export function extractPromptTextAttachments(
   if (!clean) {
     return parsePromptTextAttachmentSuffix(full);
   }
-  const prefix = `${clean}\n\n`;
-  if (!full.startsWith(prefix)) return [];
-  return parsePromptTextAttachmentSuffix(full.slice(prefix.length));
+  if (!full.startsWith(clean)) return [];
+  const rest = full.slice(clean.length);
+  // Paseo <=0.22 joined text attachments with `\n\n`; Paseo 0.23+ may use a single `\n`.
+  if (!rest.startsWith("\n") && !rest.startsWith("\r\n")) return [];
+  return parsePromptTextAttachmentSuffix(rest);
 }
 
 /**
@@ -1498,7 +1500,7 @@ export function segmentTextWithPills(
 
 /**
  * Deletes an entire mention pill when backspacing immediately after (or inside) it,
- * or immediately after its auto-inserted trailing space at line end / right after insertion.
+ * or immediately after the single trailing space following the pill.
  */
 export function computePillBackspaceDeletion(input: {
   text: string;
@@ -1506,7 +1508,7 @@ export function computePillBackspaceDeletion(input: {
   pills: readonly PillRange[];
   justInsertedEnd?: number | null;
 }): { text: string; cursor: number } | null {
-  const { text, cursor, pills, justInsertedEnd } = input;
+  const { text, cursor, pills } = input;
   if (cursor <= 0 || pills.length === 0) return null;
 
   for (const pill of pills) {
@@ -1516,11 +1518,7 @@ export function computePillBackspaceDeletion(input: {
         cursor: pill.start,
       };
     }
-    if (
-      cursor === pill.end + 1 &&
-      text[pill.end] === " " &&
-      (justInsertedEnd === cursor || cursor === text.length || text[cursor] === "\n")
-    ) {
+    if (cursor === pill.end + 1 && text[pill.end] === " ") {
       return {
         text: text.slice(0, pill.start) + text.slice(cursor),
         cursor: pill.start,
@@ -1548,7 +1546,7 @@ export function computePillForwardDelete(input: {
 }
 
 /**
- * Detects a single-character backspace into a pill (or its just-inserted trailing space)
+ * Detects a single-character backspace into a pill (or the single trailing space right after it)
  * purely from `(prevText, nextText)` so mobile soft keyboards (Gboard/iOS) delete pills atomically.
  */
 export function computeNativePillBackspaceEdit(input: {
@@ -1557,7 +1555,7 @@ export function computeNativePillBackspaceEdit(input: {
   prevPills: readonly PillRange[];
   justInsertedEnd?: number | null;
 }): { text: string; cursor: number } | null {
-  const { prevText, nextText, prevPills, justInsertedEnd } = input;
+  const { prevText, nextText, prevPills } = input;
   if (prevPills.length === 0 || nextText.length !== prevText.length - 1) {
     return null;
   }
@@ -1581,11 +1579,7 @@ export function computeNativePillBackspaceEdit(input: {
         cursor: pill.start,
       };
     }
-    if (
-      delIdx === pill.end &&
-      prevText[pill.end] === " " &&
-      justInsertedEnd === pill.end + 1
-    ) {
+    if (delIdx === pill.end && prevText[pill.end] === " ") {
       return {
         text: prevText.slice(0, pill.start) + prevText.slice(pill.end + 1),
         cursor: pill.start,
@@ -1661,11 +1655,89 @@ export interface LinePillRow {
   lineIndex: number;
   lineX: number;
   lineY: number;
+  lineWidth: number;
   lineHeight: number;
   ascender?: number;
   descender?: number;
   capHeight?: number;
   segments: LinePillSegment[];
+  trailingText: string;
+}
+
+export interface MeasuredSegmentRect {
+  x: number;
+  width: number;
+}
+
+export interface PillBoxFrame {
+  key: string;
+  left: number;
+  width: number;
+}
+
+/**
+ * Calibrates single-line spacer `<Text>` horizontal widths against `onTextLayout`'s real line
+ * width (`layout.getLineWidth` / `getLineMax`), eliminating Android BoringLayout/fontScale/Unistyles
+ * width drift so pill borders hug their text symmetrically on both sides.
+ */
+export function computeNativeHorizontalScale(input: {
+  lineWidth: number;
+  spacerLineWidth: number;
+}): number {
+  if (
+    !Number.isFinite(input.lineWidth) ||
+    !Number.isFinite(input.spacerLineWidth) ||
+    input.lineWidth <= 0 ||
+    input.spacerLineWidth <= 0
+  ) {
+    return 1;
+  }
+  const ratio = input.lineWidth / input.spacerLineWidth;
+  if (ratio < 0.7 || ratio > 1.25) {
+    return 1;
+  }
+  return ratio;
+}
+
+/**
+ * Maps measured spacer segment rects onto calibrated pill box `{ left, width }` frames with
+ * exact symmetric horizontal padding (`overhangX`) and zero text-width bloat.
+ */
+export function computeNativePillBoxFrames(input: {
+  segments: readonly LinePillSegment[];
+  segmentRects: readonly (MeasuredSegmentRect | undefined)[];
+  totalSpacerWidth: number;
+  lineWidth: number;
+  overhangX: number;
+  clampLeftZero?: boolean;
+  maxRight?: number;
+}): PillBoxFrame[] {
+  const { segments, segmentRects, totalSpacerWidth, lineWidth, overhangX, clampLeftZero, maxRight } =
+    input;
+  const scaleX = computeNativeHorizontalScale({
+    lineWidth,
+    spacerLineWidth: totalSpacerWidth,
+  });
+  const hasMaxRight = typeof maxRight === "number" && Number.isFinite(maxRight) && maxRight > 0;
+  const frames: PillBoxFrame[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (seg.kind !== "pill") continue;
+    const rect = segmentRects[i];
+    if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.width) || rect.width <= 0) {
+      continue;
+    }
+    const rawLeft = rect.x * scaleX - overhangX;
+    const rawRight = (rect.x + rect.width) * scaleX + overhangX;
+    const left = clampLeftZero ? Math.max(0, rawLeft) : rawLeft;
+    const right = hasMaxRight ? Math.min(maxRight, rawRight) : rawRight;
+    frames.push({
+      key: seg.key,
+      left,
+      width: Math.max(4, right - left),
+    });
+  }
+  return frames;
 }
 
 /**
@@ -1690,7 +1762,7 @@ export function computeNativeVerticalScale(input: {
     return fallback;
   }
   const ratio = input.editLayoutHeight / input.measuredContentHeight;
-  if (ratio < 0.72 || ratio > 1.28) {
+  if (ratio < 0.84 || ratio > 1.18) {
     return fallback;
   }
   return ratio;
@@ -1971,10 +2043,14 @@ export function mapPillsToMeasuredLines(
     }
 
     if (hasPillOnLine) {
+      const endedWithNewline = /[\r\n]$/.test(rawLineText);
+      const rawTrailing = localCursor < lineText.length ? lineText.slice(localCursor) : "";
+      const trailingText = endedWithNewline ? rawTrailing.replace(/[ \t]+$/, "") : rawTrailing;
       rows.push({
         lineIndex,
         lineX: Number.isFinite(line.x) ? line.x : 0,
         lineY: Number.isFinite(line.y) ? line.y : 0,
+        lineWidth: Number.isFinite(line.width) && line.width > 0 ? line.width : 0,
         lineHeight: Number.isFinite(line.height) && line.height > 0 ? line.height : 20,
         ...(typeof line.ascender === "number" && Number.isFinite(line.ascender)
           ? { ascender: line.ascender }
@@ -1986,6 +2062,7 @@ export function mapPillsToMeasuredLines(
           ? { capHeight: line.capHeight }
           : {}),
         segments,
+        trailingText,
       });
     }
   }

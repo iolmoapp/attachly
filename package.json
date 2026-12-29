@@ -1,7 +1,7 @@
 {
   "name": "attachly",
   "private": true,
-  "version": "1.2.10",
+  "version": "1.2.11",
   "description": "Attach anything dragged into chat (including macOS apps, folders, >50MB files as lightweight path references, and Paseo topbar/sidebar tabs as agent, terminal, or browser IDs), tag attachments with @ pills, quote text with Add to chat, and preserve chips across reloads, forks, rewinds, and harness changes.",
   "license": "MIT",
   "repository": {
