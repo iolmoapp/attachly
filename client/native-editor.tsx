@@ -105,8 +105,9 @@ const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_SNAPSHOT = () => "";
 const CLIP_BLEED_X = 8;
 const CLIP_BLEED_Y = 6;
-// Net vertical clearance inside Paseo's native `MessagePreview` (`overflow: "scroll"`) so top-line
-// and last-line pill borders never get sliced flat at the preview clip edge.
+// Net clearance inside Paseo's native `MessagePreview` (`overflow: "scroll"`) so top-line,
+// last-line, line-start, and line-end pill borders never get sliced flat at the preview clip edge.
+const MESSAGE_HORIZONTAL_CLEARANCE = 5.5;
 const MESSAGE_TOP_CLEARANCE = 4;
 const MESSAGE_BOTTOM_CLEARANCE = 4;
 // Mac-like horizontal pill overhang (1dp border + 3.5dp inner padding) paired with widened ASCII
@@ -217,7 +218,7 @@ const FULLSCREEN_WRAPPER_STYLE: ViewStyle = {
 
 const MESSAGE_WRAPPER_STYLE: ViewStyle = {
   position: "relative",
-  marginHorizontal: -CLIP_BLEED_X,
+  marginHorizontal: -(CLIP_BLEED_X - MESSAGE_HORIZONTAL_CLEARANCE),
   paddingHorizontal: CLIP_BLEED_X,
   marginTop: -(CLIP_BLEED_Y - MESSAGE_TOP_CLEARANCE),
   paddingTop: CLIP_BLEED_Y,
@@ -1667,9 +1668,13 @@ export function AttachlyNativeMessageText({
               scaleY: 1,
               isAndroid: IS_ANDROID,
             });
+            const minLeft = -(MESSAGE_HORIZONTAL_CLEARANCE - 0.5) - paddingLeft - row.lineX;
             const maxRight =
               messageWidth > 0
-                ? Math.max(0, messageWidth + CLIP_BLEED_X - 1 - paddingLeft - row.lineX)
+                ? Math.max(
+                    0,
+                    messageWidth + (MESSAGE_HORIZONTAL_CLEARANCE - 0.5) - paddingLeft - row.lineX,
+                  )
                 : undefined;
             return (
               <NativeMeasuredPillRow
@@ -1683,6 +1688,7 @@ export function AttachlyNativeMessageText({
                 allowFontScaling={allowFontScaling}
                 maxFontSizeMultiplier={maxFontSizeMultiplier}
                 wideSentSpaces
+                minLeft={minLeft}
                 maxRight={maxRight}
               />
             );
