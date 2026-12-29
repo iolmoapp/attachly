@@ -15,6 +15,8 @@ import {
   buildSentMessagePillLookup,
   computeAndroidExtendedPaddingTop,
   computeNativePillBackspaceEdit,
+  computeNativePillRowMetrics,
+  computeNativeVerticalScale,
   computePillArrowTarget,
   computePillBackspaceDeletion,
   computePillForwardDelete,
@@ -38,6 +40,7 @@ import {
   parsePromptTextAttachmentSuffix,
   parseSidebarlyDragKey,
   parseWorkspaceTabTestId,
+  resolveEditingActiveMention,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
   stripNativePillSpaces,
@@ -1173,4 +1176,130 @@ test("formatNativePillSpaces widens boundary spaces 1-to-1 around mobile pills w
     `@1000063064.jpg${NATIVE_PILL_SPACE}@Screenshot 2026-12-28 alle 21.43.30.png${NATIVE_PILL_SPACE}`,
   );
   assert.equal(stripNativePillSpaces(adjSpaced), adjacent);
+});
+
+test("computeNativeVerticalScale and computeNativePillRowMetrics eliminate Android multi-line drift and box bloat", () => {
+  // 1. Calibrates StaticLayout (~20.9dp/line) against EditText DynamicLayout (~18.4dp/line).
+  const scale = computeNativeVerticalScale({
+    editLayoutHeight: 184,
+    measuredContentHeight: 209,
+    prevScale: 1,
+  });
+  assert.ok(Math.abs(scale - 184 / 209) < 0.0001);
+
+  // 2. Ignores transient 1-frame line-count mismatches (e.g. 1 line vs 2 lines -> 0.44) and keeps prevScale.
+  assert.equal(
+    computeNativeVerticalScale({
+      editLayoutHeight: 18.4,
+      measuredContentHeight: 41.8,
+      prevScale: scale,
+    }),
+    scale,
+  );
+  assert.equal(
+    computeNativeVerticalScale({
+      editLayoutHeight: 0,
+      measuredContentHeight: 209,
+      prevScale: 0.92,
+    }),
+    0.92,
+  );
+
+  // 3. Centers optically on cap-to-descender midpoint on line 10 without overlapping adjacent lines.
+  const line10 = computeNativePillRowMetrics({
+    lineY: 209,
+    lineHeight: 20.9,
+    ascender: 15.0,
+    descender: 5.9,
+    capHeight: 12.0,
+    scaleY: scale,
+    isAndroid: true,
+  });
+  const expectedScaledY = 209 * scale; // 184.0dp (exact EditText line 10 y!)
+  const expectedScaledH = 20.9 * scale; // 18.4dp
+  const expectedBaseline = expectedScaledY + 15.0 * scale;
+  const expectedCapTop = expectedBaseline - 12.0;
+  const expectedGlyphBottom = expectedBaseline + Math.min(5.9 * scale, 12.0 * 0.28);
+  const expectedCenter = (expectedCapTop + expectedGlyphBottom) / 2;
+  assert.equal(line10.explicitBoxHeight, true);
+  assert.ok(line10.height <= expectedScaledH - 0.99);
+  assert.ok(Math.abs(line10.top + line10.height / 2 - expectedCenter) < 0.01);
+
+  // 4. iOS keeps exact CoreText lineY and lineHeight untouched.
+  assert.deepEqual(
+    computeNativePillRowMetrics({
+      lineY: 60,
+      lineHeight: 20,
+      ascender: 15,
+      descender: 5,
+      capHeight: 12,
+      scaleY: 1,
+      isAndroid: false,
+    }),
+    { top: 60, height: 20, explicitBoxHeight: false },
+  );
+});
+
+test("resolveEditingActiveMention pillifies immediately on autocomplete pick or boundary keystroke while preserving active typing", () => {
+  // 1. Autocomplete selection in mid-sentence: suppressedStart clears active mention on frame 0.
+  assert.equal(
+    resolveEditingActiveMention({
+      source: "this much @1000063093.jpg offcentered",
+      activeMention: { start: 10, end: 11, query: "" },
+      prevSource: "this much @ offcentered",
+      suppressedStart: 10,
+    }),
+    null,
+  );
+
+  // 2. Typing space at end of mention clears active mention on frame 0.
+  assert.equal(
+    resolveEditingActiveMention({
+      source: "see @1000063093.jpg ",
+      activeMention: { start: 4, end: 19, query: "1000063093.jpg" },
+      prevSource: "see @1000063093.jpg",
+    }),
+    null,
+  );
+
+  // 3. Typing an extra space mid-sentence clears active mention on frame 0.
+  assert.equal(
+    resolveEditingActiveMention({
+      source: "see @1000063093.jpg  now",
+      activeMention: { start: 4, end: 19, query: "1000063093.jpg" },
+      prevSource: "see @1000063093.jpg now",
+    }),
+    null,
+  );
+
+  // 4. Typing punctuation (comma) after mention clears active mention on frame 0.
+  assert.equal(
+    resolveEditingActiveMention({
+      source: "see @1000063093.jpg,",
+      activeMention: { start: 4, end: 19, query: "1000063093.jpg" },
+      prevSource: "see @1000063093.jpg",
+    }),
+    null,
+  );
+
+  // 5. Continuing to type more filename characters keeps the mention editable.
+  assert.deepEqual(
+    resolveEditingActiveMention({
+      source: "see @1000063093.jpg.bak",
+      activeMention: { start: 4, end: 19, query: "1000063093.jpg" },
+      prevSource: "see @1000063093.jpg",
+    }),
+    { start: 4, end: 23, query: "1000063093.jpg.bak" },
+  );
+
+  // 6. Unchanged mid-sentence mention keeps cursor editable before existing space.
+  const existing = { start: 4, end: 19, query: "1000063093.jpg" };
+  assert.deepEqual(
+    resolveEditingActiveMention({
+      source: "see @1000063093.jpg now",
+      activeMention: existing,
+      prevSource: "see @1000063093.jpg now",
+    }),
+    existing,
+  );
 });

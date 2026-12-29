@@ -42,6 +42,7 @@ import {
   parsePaseoTabReferenceText,
   parsePathReferenceText,
   parseWorkspaceFileWireAttachment,
+  resolveEditingActiveMention,
   segmentTextWithPills,
   splitFlattenedPromptAttachments,
   stripQuotesFromAtToken,
@@ -259,6 +260,8 @@ interface ComposerEditorContextValue {
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   activeMention: MentionRange | null;
   lastInsertedPillEndRef: { current: number | null };
+  suppressedMentionStartRef?: { current: number | null };
+  userInputRef?: { current: string };
   restoredWorkspaceByTitle: ReadonlyMap<string, RestoredWorkspaceDisplayInfo>;
   customAttachmentByTitle: ReadonlyMap<string, CustomTextAttachmentDisplayInfo>;
   textSource?: ComposerTextSource;
@@ -267,6 +270,7 @@ interface ComposerEditorContextValue {
 interface AnchorAttachmentsContextValue {
   rawAttachments: readonly unknown[];
   lastInsertedPillEndRef: { current: number | null };
+  suppressedMentionStartRef: { current: number | null };
 }
 
 interface UserMessageContextValue {
@@ -444,6 +448,8 @@ function wrapPromptLanguageWithAttachlyPills(
   pillLookup: ReadonlyMap<string, PillDescriptor>,
   options: {
     getActiveMention?: () => MentionRange | null;
+    getPrevSource?: () => string | undefined;
+    getSuppressedMentionStart?: () => number | null;
     fallbackQuotedMentions?: boolean;
   },
 ): unknown {
@@ -467,8 +473,17 @@ function wrapPromptLanguageWithAttachlyPills(
     [grammarSym]: {
       read(source: string, phase: "editing" | "sent"): readonly PaseoPromptTokenLike[] {
         const baseTokens = origGrammar.read(source, phase);
+        const editingActiveMention =
+          phase === "editing"
+            ? resolveEditingActiveMention({
+                source,
+                activeMention: options.getActiveMention?.() ?? null,
+                prevSource: options.getPrevSource?.(),
+                suppressedStart: options.getSuppressedMentionStart?.() ?? null,
+              })
+            : null;
         const ranges = findPillRanges(source, pillLookup, {
-          activeMention: phase === "editing" ? options.getActiveMention?.() ?? null : null,
+          activeMention: editingActiveMention,
           fallbackQuotedMentions: options.fallbackQuotedMentions,
         });
         if (ranges.length === 0) return baseTokens;
@@ -1031,6 +1046,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const show = bindingProps?.show ?? false;
 
     const lastInsertedPillEndRef = useRef<number | null>(null);
+    const suppressedMentionStartRef = useRef<number | null>(null);
+    const userInputRef = useRef<string>("");
     const noopSubscribe = useCallback(() => () => {}, []);
     const emptyText = useCallback(() => "", []);
     const zeroCursor = useCallback(() => 0, []);
@@ -1040,6 +1057,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       text ? text.getSnapshot : emptyText,
       text ? text.getSnapshot : emptyText,
     );
+    userInputRef.current = userInput;
     const cursorIndex = useSyncExternalStore(
       cursor ? cursor.subscribe : noopSubscribe,
       cursor ? cursor.getState : zeroCursor,
@@ -1064,6 +1082,12 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
       () => (isShown ? findActiveAtMention(userInput, clampedCursor) : null),
       [clampedCursor, isShown, userInput],
     );
+    if (
+      suppressedMentionStartRef.current !== null &&
+      (!activeMention || activeMention.start !== suppressedMentionStartRef.current)
+    ) {
+      suppressedMentionStartRef.current = null;
+    }
 
     const mentionItems = useMemo(
       () => buildAttachmentMentionItems(rawAttachments, getAttachedFolderPaths()),
@@ -1088,6 +1112,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         pillLookup,
         activeMention,
         lastInsertedPillEndRef,
+        suppressedMentionStartRef,
+        userInputRef,
         restoredWorkspaceByTitle,
         customAttachmentByTitle,
         ...(text ? { textSource: text } : {}),
@@ -1096,7 +1122,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     );
 
     const anchorCtx = useMemo<AnchorAttachmentsContextValue>(
-      () => ({ rawAttachments, lastInsertedPillEndRef }),
+      () => ({ rawAttachments, lastInsertedPillEndRef, suppressedMentionStartRef }),
       [rawAttachments],
     );
 
@@ -1136,9 +1162,14 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
     const anchorCtx = useContext(AttachlyAnchorAttachmentsCtx);
     const innerRef = useRef<ComposerAutocompleteHandle | null>(null);
     const localLastInsertedPillEndRef = useRef<number | null>(null);
+    const localSuppressedMentionStartRef = useRef<number | null>(null);
+    const userInputRef = useRef<string>("");
     const lastInsertedPillEndRef = anchorCtx?.lastInsertedPillEndRef ?? localLastInsertedPillEndRef;
+    const suppressedMentionStartRef =
+      anchorCtx?.suppressedMentionStartRef ?? localSuppressedMentionStartRef;
 
     const userInput = useSyncExternalStore(text.subscribe, text.getSnapshot, text.getSnapshot);
+    userInputRef.current = userInput;
     const cursorIndex = useSyncExternalStore(cursor.subscribe, cursor.getState, cursor.getState);
     const folderVersion = useSyncExternalStore(
       subscribeFolderRegistry,
@@ -1321,6 +1352,8 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
             Platform.OS === "web" ? picked.insertToken : stripQuotesFromAtToken(picked.insertToken),
         });
         lastInsertedPillEndRef.current = replaced.cursor;
+        // Mark this mention completed before synchronous TipTap retokenize runs inside replaceText.
+        suppressedMentionStartRef.current = liveMention.start;
         if (typeof inputRef?.current?.replaceText === "function") {
           inputRef.current.replaceText(replaced.text, {
             start: replaced.cursor,
@@ -1331,7 +1364,16 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         }
         inputRef?.current?.focus?.();
       },
-      [activeMention, clampedCursor, configuration, inputRef, options, userInput],
+      [
+        activeMention,
+        clampedCursor,
+        configuration,
+        inputRef,
+        lastInsertedPillEndRef,
+        options,
+        suppressedMentionStartRef,
+        userInput,
+      ],
     );
 
     const handleSelect = useCallback(
@@ -1409,11 +1451,21 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         pillLookup,
         activeMention,
         lastInsertedPillEndRef,
+        suppressedMentionStartRef,
+        userInputRef,
         restoredWorkspaceByTitle,
         customAttachmentByTitle,
         textSource: text,
       }),
-      [activeMention, customAttachmentByTitle, lastInsertedPillEndRef, pillLookup, restoredWorkspaceByTitle, text],
+      [
+        activeMention,
+        customAttachmentByTitle,
+        lastInsertedPillEndRef,
+        pillLookup,
+        restoredWorkspaceByTitle,
+        suppressedMentionStartRef,
+        text,
+      ],
     );
 
     const innerEl = renderOrig(OrigType, {
@@ -1928,19 +1980,27 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
   function AttachlyPromptEditorBridge(rawProps: Record<string, unknown>) {
     const { __attachlyOrigType: OrigType, ...rest } = rawProps;
     const editorCtx = useContext(AttachlyComposerEditorCtx);
-    const activeMentionRef = useRef<MentionRange | null>(editorCtx?.activeMention ?? null);
-    activeMentionRef.current = editorCtx?.activeMention ?? null;
+    const activeMention = editorCtx?.activeMention ?? null;
+    const activeMentionKey = activeMention ? `${activeMention.start}:${activeMention.end}` : "";
+    const activeMentionRef = useRef<MentionRange | null>(activeMention);
+    activeMentionRef.current = activeMention;
+    const userInputSourceRef = editorCtx?.userInputRef;
+    const suppressedMentionStartRef = editorCtx?.suppressedMentionStartRef;
 
     const basePrompt = rest.prompt;
     const pillLookup = editorCtx?.pillLookup;
+    // Include activeMentionKey so PromptSession.update re-runs readTokens immediately when a mention ends.
     const wrappedPrompt = useMemo(
       () =>
         pillLookup && pillLookup.size > 0
           ? wrapPromptLanguageWithAttachlyPills(basePrompt, pillLookup, {
               getActiveMention: () => activeMentionRef.current,
+              getPrevSource: () => userInputSourceRef?.current,
+              getSuppressedMentionStart: () => suppressedMentionStartRef?.current ?? null,
             })
           : basePrompt,
-      [basePrompt, pillLookup],
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [activeMentionKey, basePrompt, pillLookup, suppressedMentionStartRef, userInputSourceRef],
     );
 
     if (wrappedPrompt === basePrompt) {

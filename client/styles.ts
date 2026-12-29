@@ -204,6 +204,21 @@ const ATTACHLY_CSS = `
   pointer-events: none !important;
 }
 
+/* Style Paseo 0.23+ @ attachment pills with Attachly's crisp outline & neutral fill (matching mobile) */
+[data-testid="prompt-token-pill"][data-token-kind="file"] {
+  background-color: rgba(148, 163, 184, 0.16) !important;
+  box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.42) !important;
+  color: #cbd5e1 !important;
+  border-radius: 6px !important;
+  padding-inline: 6px !important;
+}
+
+:root[${THEME_ATTR}="light"] [data-testid="prompt-token-pill"][data-token-kind="file"] {
+  background-color: rgba(100, 116, 139, 0.12) !important;
+  box-shadow: inset 0 0 0 1px rgba(100, 116, 139, 0.36) !important;
+  color: #475569 !important;
+}
+
 /* Hide Paseo 0.23+ attachment type icons inside @ pills so only @text renders */
 [data-testid="prompt-token-pill"][data-token-kind="file"] > span[aria-hidden] {
   display: none !important;

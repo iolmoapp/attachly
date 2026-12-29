@@ -1646,6 +1646,9 @@ export interface MeasuredTextLine {
   y: number;
   width: number;
   height: number;
+  ascender?: number;
+  descender?: number;
+  capHeight?: number;
 }
 
 export interface LinePillSegment {
@@ -1659,7 +1662,153 @@ export interface LinePillRow {
   lineX: number;
   lineY: number;
   lineHeight: number;
+  ascender?: number;
+  descender?: number;
+  capHeight?: number;
   segments: LinePillSegment[];
+}
+
+/**
+ * Calibrates Android `<Text>` StaticLayout vertical coordinates against `PasteInputEditText`'s
+ * actual `DynamicLayout` height from `onContentSizeChange`, ignoring transient line-count mismatches.
+ */
+export function computeNativeVerticalScale(input: {
+  editLayoutHeight: number;
+  measuredContentHeight: number;
+  prevScale?: number;
+}): number {
+  const fallback =
+    typeof input.prevScale === "number" && Number.isFinite(input.prevScale) && input.prevScale > 0
+      ? input.prevScale
+      : 1;
+  if (
+    !Number.isFinite(input.editLayoutHeight) ||
+    !Number.isFinite(input.measuredContentHeight) ||
+    input.editLayoutHeight <= 0 ||
+    input.measuredContentHeight <= 0
+  ) {
+    return fallback;
+  }
+  const ratio = input.editLayoutHeight / input.measuredContentHeight;
+  if (ratio < 0.72 || ratio > 1.28) {
+    return fallback;
+  }
+  return ratio;
+}
+
+/**
+ * Computes exact pill row top & box height for native mobile overlays. On Android, uses measured
+ * `ascender`/`descender`/`capHeight` scaled by `scaleY` so pills center optically on glyphs without
+ * accumulating per-line StaticLayout-vs-EditText drift or inflating into neighboring lines.
+ */
+export function computeNativePillRowMetrics(input: {
+  lineY: number;
+  lineHeight: number;
+  ascender?: number;
+  descender?: number;
+  capHeight?: number;
+  scaleY?: number;
+  isAndroid: boolean;
+}): { top: number; height: number; explicitBoxHeight: boolean } {
+  const scaleY =
+    typeof input.scaleY === "number" && Number.isFinite(input.scaleY) && input.scaleY > 0
+      ? input.scaleY
+      : 1;
+  const scaledY = input.lineY * scaleY;
+  const scaledHeight = Math.max(1, input.lineHeight * scaleY);
+
+  if (!input.isAndroid) {
+    return { top: scaledY, height: scaledHeight, explicitBoxHeight: false };
+  }
+
+  const ascender =
+    typeof input.ascender === "number" && Number.isFinite(input.ascender) && input.ascender > 0
+      ? input.ascender
+      : 0;
+  const capHeight =
+    typeof input.capHeight === "number" && Number.isFinite(input.capHeight) && input.capHeight > 0
+      ? input.capHeight
+      : 0;
+  const descender =
+    typeof input.descender === "number" && Number.isFinite(input.descender) && input.descender > 0
+      ? input.descender
+      : 0;
+
+  if (ascender > 0 && capHeight > 0) {
+    const baselineInLine = Math.min(scaledHeight, ascender * scaleY);
+    const capTopInLine = Math.max(0, baselineInLine - capHeight);
+    const descSpan = descender > 0 ? Math.min(descender * scaleY, capHeight * 0.28) : capHeight * 0.25;
+    const glyphBottomInLine = Math.min(scaledHeight, baselineInLine + descSpan);
+    const opticalCenterY = scaledY + (capTopInLine + glyphBottomInLine) / 2;
+    const glyphSpan = Math.max(capHeight, glyphBottomInLine - capTopInLine);
+    const maxNonOverlapping = Math.max(glyphSpan + 2, scaledHeight - 1);
+    const boxHeight = Math.min(maxNonOverlapping, glyphSpan + 4);
+    return {
+      top: opticalCenterY - boxHeight / 2,
+      height: boxHeight,
+      explicitBoxHeight: true,
+    };
+  }
+
+  const fallbackHeight = Math.max(1, scaledHeight - 2);
+  return {
+    top: scaledY + (scaledHeight - fallbackHeight) / 2 - 1.5,
+    height: fallbackHeight,
+    explicitBoxHeight: false,
+  };
+}
+
+const EDITING_MENTION_TERMINATOR_RE = /[\s\n\r\t"'<>,;:!?)\]}>&]/;
+
+/**
+ * Reconciles React's last committed `activeMention` with the live ProseMirror string during a
+ * synchronous edit transaction so autocomplete picks and boundary keystrokes pillify on frame 0.
+ */
+export function resolveEditingActiveMention(input: {
+  source: string;
+  activeMention: MentionRange | null;
+  prevSource?: string;
+  suppressedStart?: number | null;
+}): MentionRange | null {
+  const { source, activeMention, prevSource, suppressedStart } = input;
+  if (!activeMention) return null;
+  if (suppressedStart !== null && suppressedStart !== undefined && suppressedStart === activeMention.start) {
+    return null;
+  }
+  if (activeMention.start < 0 || source[activeMention.start] !== "@") {
+    return null;
+  }
+
+  const prefixMatches =
+    activeMention.end <= source.length &&
+    source.slice(activeMention.start + 1, activeMention.end) === activeMention.query;
+
+  if (prefixMatches && activeMention.end < source.length) {
+    const nextChar = source[activeMention.end]!;
+    if (EDITING_MENTION_TERMINATOR_RE.test(nextChar)) {
+      const prevNextChar = prevSource !== undefined ? prevSource[activeMention.end] : undefined;
+      if (
+        prevSource === undefined ||
+        prevNextChar !== nextChar ||
+        source.length > prevSource.length
+      ) {
+        return null;
+      }
+      return activeMention;
+    }
+
+    let expandedEnd = activeMention.end;
+    while (expandedEnd < source.length && !INVALID_MENTION_QUERY_CHARS.test(source[expandedEnd]!)) {
+      expandedEnd += 1;
+    }
+    return {
+      start: activeMention.start,
+      end: expandedEnd,
+      query: source.slice(activeMention.start + 1, expandedEnd),
+    };
+  }
+
+  return activeMention;
 }
 
 /**
@@ -1827,6 +1976,15 @@ export function mapPillsToMeasuredLines(
         lineX: Number.isFinite(line.x) ? line.x : 0,
         lineY: Number.isFinite(line.y) ? line.y : 0,
         lineHeight: Number.isFinite(line.height) && line.height > 0 ? line.height : 20,
+        ...(typeof line.ascender === "number" && Number.isFinite(line.ascender)
+          ? { ascender: line.ascender }
+          : {}),
+        ...(typeof line.descender === "number" && Number.isFinite(line.descender)
+          ? { descender: line.descender }
+          : {}),
+        ...(typeof line.capHeight === "number" && Number.isFinite(line.capHeight)
+          ? { capHeight: line.capHeight }
+          : {}),
         segments,
       });
     }

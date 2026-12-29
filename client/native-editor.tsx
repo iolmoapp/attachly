@@ -18,6 +18,7 @@ import {
   type LayoutChangeEvent,
   type NativeSyntheticEvent,
   type StyleProp,
+  type TextInputContentSizeChangeEventData,
   type TextInputScrollEventData,
   type TextLayoutEventData,
   type TextStyle,
@@ -26,6 +27,8 @@ import {
 import {
   computeAndroidExtendedPaddingTop,
   computeNativePillBackspaceEdit,
+  computeNativePillRowMetrics,
+  computeNativeVerticalScale,
   detectThemeModeFromForeground,
   findPillRanges,
   formatNativePillSpaces,
@@ -64,6 +67,7 @@ export interface NativeComposerInputProps {
     };
   }) => void;
   onScroll?: (event: NativeSyntheticEvent<TextInputScrollEventData>) => void;
+  onContentSizeChange?: (event: NativeSyntheticEvent<TextInputContentSizeChangeEventData>) => void;
   onLayout?: (event: LayoutChangeEvent) => void;
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   activeMention: MentionRange | null;
@@ -84,9 +88,7 @@ const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_SNAPSHOT = () => "";
 const CLIP_BLEED_X = 8;
 const CLIP_BLEED_Y = 6;
-// Android FontMetrics reserves extra bottom font padding below the baseline, making boxes sized
-// to StaticLayout lineHeight sit ~2.5dp too low relative to cap-to-descender optical center.
-const ANDROID_PILL_VERTICAL_OFFSET = Platform.OS === "android" ? -2.5 : 0;
+const IS_ANDROID = Platform.OS === "android";
 
 const NATIVE_PILL_PALETTE = {
   dark: {
@@ -204,7 +206,16 @@ function resolvePaddingNumber(
 }
 
 function normalizeMeasuredLines(
-  rawLines: readonly { text?: string; x?: number; y?: number; width?: number; height?: number }[],
+  rawLines: readonly {
+    text?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    ascender?: number;
+    descender?: number;
+    capHeight?: number;
+  }[],
 ): MeasuredTextLine[] {
   return rawLines.map((line) => ({
     text: (typeof line.text === "string" ? line.text : "").replace(/\u200B/g, ""),
@@ -212,6 +223,15 @@ function normalizeMeasuredLines(
     y: typeof line.y === "number" && Number.isFinite(line.y) ? line.y : 0,
     width: typeof line.width === "number" && Number.isFinite(line.width) ? line.width : 0,
     height: typeof line.height === "number" && Number.isFinite(line.height) ? line.height : 0,
+    ...(typeof line.ascender === "number" && Number.isFinite(line.ascender)
+      ? { ascender: line.ascender }
+      : {}),
+    ...(typeof line.descender === "number" && Number.isFinite(line.descender)
+      ? { descender: line.descender }
+      : {}),
+    ...(typeof line.capHeight === "number" && Number.isFinite(line.capHeight)
+      ? { capHeight: line.capHeight }
+      : {}),
   }));
 }
 
@@ -228,7 +248,9 @@ function areMeasuredLinesEqual(
       Math.abs(a.x - b.x) >= 0.5 ||
       Math.abs(a.y - b.y) >= 0.5 ||
       Math.abs(a.width - b.width) >= 0.5 ||
-      Math.abs(a.height - b.height) >= 0.5
+      Math.abs(a.height - b.height) >= 0.5 ||
+      Math.abs((a.ascender ?? 0) - (b.ascender ?? 0)) >= 0.5 ||
+      Math.abs((a.capHeight ?? 0) - (b.capHeight ?? 0)) >= 0.5
     ) {
       return false;
     }
@@ -255,6 +277,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     onChangeText,
     onSelectionChange,
     onScroll,
+    onContentSizeChange,
     onLayout,
     androidIntrinsicHeight,
     style,
@@ -289,6 +312,8 @@ export const AttachlyNativeComposerInput = forwardRef<
   const [localText, setLocalText] = useState<string>(initialValue);
   const [scrollOffsetY, setScrollOffsetY] = useState<number>(0);
   const [inputHeight, setInputHeight] = useState<number>(0);
+  const [editContentHeight, setEditContentHeight] = useState<number>(0);
+  const lastStableScaleRef = useRef<number>(1);
   const [measuredLines, setMeasuredLines] = useState<readonly MeasuredTextLine[]>([]);
 
   const syncedExternalText = useSyncExternalStore(
@@ -310,6 +335,8 @@ export const AttachlyNativeComposerInput = forwardRef<
   onSelectionChangeRef.current = onSelectionChange;
   const onScrollRef = useRef(onScroll);
   onScrollRef.current = onScroll;
+  const onContentSizeChangeRef = useRef(onContentSizeChange);
+  onContentSizeChangeRef.current = onContentSizeChange;
   const onLayoutRef = useRef(onLayout);
   onLayoutRef.current = onLayout;
 
@@ -321,10 +348,11 @@ export const AttachlyNativeComposerInput = forwardRef<
   }, [initialValue, textSource]);
 
   useEffect(() => {
-    if (liveText.length === 0 && scrollOffsetY !== 0) {
-      setScrollOffsetY(0);
+    if (liveText.length === 0) {
+      if (scrollOffsetY !== 0) setScrollOffsetY(0);
+      if (editContentHeight !== 0) setEditContentHeight(0);
     }
-  }, [liveText.length, scrollOffsetY]);
+  }, [editContentHeight, liveText.length, scrollOffsetY]);
 
   // Strip surrounding quotes from known `@"..."` attachment tokens (e.g. drafts synced from Mac)
   // so mobile pills render cleanly as `@file name.png` without visible quotes.
@@ -413,6 +441,7 @@ export const AttachlyNativeComposerInput = forwardRef<
         skipEchoTextRef.current = null;
         if (!textSource) setLocalText("");
         setScrollOffsetY(0);
+        setEditContentHeight(0);
         lastInsertedPillEndRef.current = null;
         innerRef.current?.reset();
       },
@@ -492,6 +521,17 @@ export const AttachlyNativeComposerInput = forwardRef<
     onScrollRef.current?.(event);
   }, []);
 
+  const handleContentSizeChange = useCallback(
+    (event: NativeSyntheticEvent<TextInputContentSizeChangeEventData>) => {
+      const nextH = event?.nativeEvent?.contentSize?.height;
+      if (typeof nextH === "number" && Number.isFinite(nextH) && nextH > 0) {
+        setEditContentHeight((prev) => (Math.abs(prev - nextH) >= 0.25 ? nextH : prev));
+      }
+      onContentSizeChangeRef.current?.(event);
+    },
+    [],
+  );
+
   const updateInputHeight = useCallback((height: unknown) => {
     if (typeof height === "number" && Number.isFinite(height) && height > 0) {
       setInputHeight((prev) => (Math.abs(prev - height) >= 0.5 ? height : prev));
@@ -531,6 +571,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     adjustedInputStyle,
     measureTextStyle,
     spacerTextStyle,
+    pillSpacerTextStyle,
     pillBoxStyle,
     paddingTop,
     paddingBottom,
@@ -582,12 +623,18 @@ export const AttachlyNativeComposerInput = forwardRef<
       color: INVISIBLE_NATIVE_TEXT_COLOR,
     };
 
+    const pillSpacer: TextStyle = {
+      ...spacer,
+      ...(IS_ANDROID ? { includeFontPadding: false } : {}),
+    };
+
     const mode = resolveNativeThemeMode(style, rest.placeholderTextColor);
     return {
       wrapperStyle: isFullscreen ? FULLSCREEN_WRAPPER_STYLE : COMPACT_WRAPPER_STYLE,
       adjustedInputStyle: [style, explicitPadding],
       measureTextStyle: measure,
       spacerTextStyle: spacer,
+      pillSpacerTextStyle: pillSpacer,
       pillBoxStyle: buildRoundedPillBoxStyle(NATIVE_PILL_PALETTE[mode]),
       paddingTop: pTop,
       paddingBottom: pBottom,
@@ -624,8 +671,30 @@ export const AttachlyNativeComposerInput = forwardRef<
     }
   }, [hasPills, measuredLines.length]);
 
+  const measuredContentHeight = useMemo(() => {
+    if (measuredLines.length === 0) return 0;
+    const lastLine = measuredLines[measuredLines.length - 1]!;
+    return lastLine.y + lastLine.height;
+  }, [measuredLines]);
+
+  const editLayoutHeight =
+    IS_ANDROID && editContentHeight > 0
+      ? Math.max(0, editContentHeight - paddingTop - paddingBottom)
+      : 0;
+
+  const verticalScale = useMemo(() => {
+    if (!IS_ANDROID) return 1;
+    const next = computeNativeVerticalScale({
+      editLayoutHeight,
+      measuredContentHeight,
+      prevScale: lastStableScaleRef.current,
+    });
+    lastStableScaleRef.current = next;
+    return next;
+  }, [editLayoutHeight, measuredContentHeight]);
+
   const extendedTopOffset = useMemo(() => {
-    if (Platform.OS !== "android" || measuredLines.length === 0) return 0;
+    if (!IS_ANDROID || measuredLines.length === 0) return 0;
     const intrinsicMin =
       typeof androidIntrinsicHeight?.minHeight === "number" &&
       Number.isFinite(androidIntrinsicHeight.minHeight)
@@ -633,18 +702,27 @@ export const AttachlyNativeComposerInput = forwardRef<
         : 0;
     if (intrinsicMin <= 0 || inputHeight <= 0) return 0;
     const firstLine = measuredLines[0]!;
-    const lastLine = measuredLines[measuredLines.length - 1]!;
-    const contentHeight = lastLine.y + lastLine.height;
+    const effectiveContentHeight =
+      editLayoutHeight > 0 ? editLayoutHeight : measuredContentHeight * verticalScale;
     return computeAndroidExtendedPaddingTop({
       inputHeight,
       paddingTop,
       paddingBottom,
       intrinsicMin,
-      contentHeight,
-      firstLineHeight: firstLine.height,
+      contentHeight: effectiveContentHeight,
+      firstLineHeight: firstLine.height * verticalScale,
       lineCount: measuredLines.length,
     });
-  }, [androidIntrinsicHeight?.minHeight, inputHeight, measuredLines, paddingBottom, paddingTop]);
+  }, [
+    androidIntrinsicHeight?.minHeight,
+    editLayoutHeight,
+    inputHeight,
+    measuredContentHeight,
+    measuredLines,
+    paddingBottom,
+    paddingTop,
+    verticalScale,
+  ]);
 
   const pillRows = useMemo(
     () => (hasPills ? mapPillsToMeasuredLines(displayText, pillRanges, measuredLines) : []),
@@ -661,6 +739,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     onChangeText: handleChangeText,
     onSelectionChange: handleSelectionChange,
     onScroll: handleScroll,
+    onContentSizeChange: handleContentSizeChange,
     onLayout: handleInputLayout,
   }) as ReactNode;
 
@@ -687,40 +766,37 @@ export const AttachlyNativeComposerInput = forwardRef<
           importantForAccessibility="no-hide-descendants"
           style={PILL_CLIP_STYLE}
         >
-          {pillRows.map((row) => (
-            <View
-              key={`row-${row.lineIndex}`}
-              style={{
-                position: "absolute",
-                left: paddingLeft + row.lineX,
-                paddingLeft: CLIP_BLEED_X,
-                top:
-                  CLIP_BLEED_Y +
-                  paddingTop +
-                  extendedTopOffset +
-                  row.lineY +
-                  ANDROID_PILL_VERTICAL_OFFSET -
-                  scrollOffsetY,
-                height: row.lineHeight,
-                width: 4000,
-                flexDirection: "row",
-                alignItems: "center",
-              }}
-            >
-              {row.segments.map((seg) =>
-                seg.kind === "text" ? (
-                  <Text
-                    key={seg.key}
-                    accessible={false}
-                    allowFontScaling={allowFontScaling}
-                    maxFontSizeMultiplier={maxFontSizeMultiplier}
-                    style={spacerTextStyle}
-                  >
-                    {seg.text}
-                  </Text>
-                ) : (
-                  <View key={seg.key} style={pillBoxStyle}>
+          {pillRows.map((row) => {
+            const metrics = computeNativePillRowMetrics({
+              lineY: row.lineY,
+              lineHeight: row.lineHeight,
+              ascender: row.ascender,
+              descender: row.descender,
+              capHeight: row.capHeight,
+              scaleY: verticalScale,
+              isAndroid: IS_ANDROID,
+            });
+            const rowPillBoxStyle = metrics.explicitBoxHeight
+              ? [pillBoxStyle, { height: metrics.height, justifyContent: "center" as const }]
+              : pillBoxStyle;
+            return (
+              <View
+                key={`row-${row.lineIndex}`}
+                style={{
+                  position: "absolute",
+                  left: paddingLeft + row.lineX,
+                  paddingLeft: CLIP_BLEED_X,
+                  top: CLIP_BLEED_Y + paddingTop + extendedTopOffset + metrics.top - scrollOffsetY,
+                  height: metrics.height,
+                  width: 4000,
+                  flexDirection: "row",
+                  alignItems: "center",
+                }}
+              >
+                {row.segments.map((seg) =>
+                  seg.kind === "text" ? (
                     <Text
+                      key={seg.key}
                       accessible={false}
                       allowFontScaling={allowFontScaling}
                       maxFontSizeMultiplier={maxFontSizeMultiplier}
@@ -728,11 +804,22 @@ export const AttachlyNativeComposerInput = forwardRef<
                     >
                       {seg.text}
                     </Text>
-                  </View>
-                ),
-              )}
-            </View>
-          ))}
+                  ) : (
+                    <View key={seg.key} style={rowPillBoxStyle}>
+                      <Text
+                        accessible={false}
+                        allowFontScaling={allowFontScaling}
+                        maxFontSizeMultiplier={maxFontSizeMultiplier}
+                        style={pillSpacerTextStyle}
+                      >
+                        {seg.text}
+                      </Text>
+                    </View>
+                  ),
+                )}
+              </View>
+            );
+          })}
         </View>
       ) : null}
       {nativeInputElement}
@@ -801,27 +888,33 @@ export function AttachlyNativeMessageText({
     return { displayText: spaced, displayPillRanges: ranges, displaySegments: mappedSegments };
   }, [segments]);
 
-  const { spacerTextStyle, pillBoxStyle, pillTintStyle, paddingTop, paddingLeft } = useMemo(() => {
-    const flat = StyleSheet.flatten(style) ?? {};
-    const mode = resolveNativeThemeMode(style);
-    const palette = NATIVE_PILL_PALETTE[mode];
-    const typography = extractTypographyStyle(flat);
-    return {
-      spacerTextStyle: {
+  const { spacerTextStyle, pillSpacerTextStyle, pillBoxStyle, pillTintStyle, paddingTop, paddingLeft } =
+    useMemo(() => {
+      const flat = StyleSheet.flatten(style) ?? {};
+      const mode = resolveNativeThemeMode(style);
+      const palette = NATIVE_PILL_PALETTE[mode];
+      const typography = extractTypographyStyle(flat);
+      const spacer: TextStyle = {
         ...typography,
         color: INVISIBLE_NATIVE_TEXT_COLOR,
-      } satisfies TextStyle,
-      pillBoxStyle: buildRoundedPillBoxStyle(palette),
-      pillTintStyle: { color: palette.text } satisfies TextStyle,
-      paddingTop: resolvePaddingNumber(flat.paddingTop, flat.paddingVertical, flat.padding, 0),
-      paddingLeft: resolvePaddingNumber(
-        flat.paddingLeft ?? flat.paddingStart,
-        flat.paddingHorizontal,
-        flat.padding,
-        0,
-      ),
-    };
-  }, [style]);
+      };
+      return {
+        spacerTextStyle: spacer,
+        pillSpacerTextStyle: {
+          ...spacer,
+          ...(IS_ANDROID ? { includeFontPadding: false } : {}),
+        } satisfies TextStyle,
+        pillBoxStyle: buildRoundedPillBoxStyle(palette),
+        pillTintStyle: { color: palette.text } satisfies TextStyle,
+        paddingTop: resolvePaddingNumber(flat.paddingTop, flat.paddingVertical, flat.padding, 0),
+        paddingLeft: resolvePaddingNumber(
+          flat.paddingLeft ?? flat.paddingStart,
+          flat.paddingHorizontal,
+          flat.padding,
+          0,
+        ),
+      };
+    }, [style]);
 
   const pillRows = useMemo(
     () => mapPillsToMeasuredLines(displayText, displayPillRanges, measuredLines),
@@ -853,44 +946,58 @@ export function AttachlyNativeMessageText({
           importantForAccessibility="no-hide-descendants"
           style={PILL_CLIP_STYLE}
         >
-          {pillRows.map((row) => (
-            <View
-              key={`row-${row.lineIndex}`}
-              style={{
-                position: "absolute",
-                left: paddingLeft + row.lineX,
-                paddingLeft: CLIP_BLEED_X,
-                top: CLIP_BLEED_Y + paddingTop + row.lineY + ANDROID_PILL_VERTICAL_OFFSET,
-                height: row.lineHeight,
-                width: 4000,
-                flexDirection: "row",
-                alignItems: "center",
-              }}
-            >
-              {row.segments.map((seg) =>
-                seg.kind === "text" ? (
-                  <Text
-                    key={seg.key}
-                    accessible={false}
-                    allowFontScaling={allowFontScaling}
-                    style={spacerTextStyle}
-                  >
-                    {seg.text}
-                  </Text>
-                ) : (
-                  <View key={seg.key} style={pillBoxStyle}>
+          {pillRows.map((row) => {
+            const metrics = computeNativePillRowMetrics({
+              lineY: row.lineY,
+              lineHeight: row.lineHeight,
+              ascender: row.ascender,
+              descender: row.descender,
+              capHeight: row.capHeight,
+              scaleY: 1,
+              isAndroid: IS_ANDROID,
+            });
+            const rowPillBoxStyle = metrics.explicitBoxHeight
+              ? [pillBoxStyle, { height: metrics.height, justifyContent: "center" as const }]
+              : pillBoxStyle;
+            return (
+              <View
+                key={`row-${row.lineIndex}`}
+                style={{
+                  position: "absolute",
+                  left: paddingLeft + row.lineX,
+                  paddingLeft: CLIP_BLEED_X,
+                  top: CLIP_BLEED_Y + paddingTop + metrics.top,
+                  height: metrics.height,
+                  width: 4000,
+                  flexDirection: "row",
+                  alignItems: "center",
+                }}
+              >
+                {row.segments.map((seg) =>
+                  seg.kind === "text" ? (
                     <Text
+                      key={seg.key}
                       accessible={false}
                       allowFontScaling={allowFontScaling}
                       style={spacerTextStyle}
                     >
                       {seg.text}
                     </Text>
-                  </View>
-                ),
-              )}
-            </View>
-          ))}
+                  ) : (
+                    <View key={seg.key} style={rowPillBoxStyle}>
+                      <Text
+                        accessible={false}
+                        allowFontScaling={allowFontScaling}
+                        style={pillSpacerTextStyle}
+                      >
+                        {seg.text}
+                      </Text>
+                    </View>
+                  ),
+                )}
+              </View>
+            );
+          })}
         </View>
       ) : null}
       {foregroundElement}
