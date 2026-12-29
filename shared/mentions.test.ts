@@ -13,7 +13,9 @@ import {
   buildPaseoTabAttachment,
   buildPathReferenceAttachment,
   buildSentMessagePillLookup,
+  collectComposerPadPositions,
   computeAndroidExtendedPaddingTop,
+  computeNativeComposerDisplayBackspace,
   computeNativePillBackspaceEdit,
   computeNativePillBoxFrames,
   computeNativePillRowMetrics,
@@ -29,8 +31,12 @@ import {
   filterAttachmentMentionItems,
   findActiveAtMention,
   findPillRanges,
+  formatComposerPillDisplay,
   hasActiveSlashCommand,
+  inferPostEditCursor,
   isMacAppBundlePath,
+  mapCanonicalOffsetToDisplay,
+  mapDisplayOffsetToCanonical,
   mapPillsToMeasuredLines,
   nextMessageQuoteNumber,
   parseColorRgb,
@@ -42,8 +48,10 @@ import {
   parseWorkspaceTabTestId,
   resolveEditingActiveMention,
   segmentTextWithPills,
+  snapNativeComposerSelection,
   splitFlattenedPromptAttachments,
   stepAndroidFontScaleCalibration,
+  stripComposerPillPadSpaces,
   stripNativePillSpaces,
   stripQuotesFromKnownPills,
 } from "./mentions.ts";
@@ -1381,6 +1389,178 @@ test("extractPromptTextAttachments recovers Paseo 0.23 single-newline quotes and
   assert.equal(mixed[0]?.text, "Workspace file: src/a.ts\nLines: 10-20");
   assert.equal(mixed[1]?.text, "Quoted from assistant message (@quote-1):\nFirst para\n\nSecond para");
   assert.equal(mixed[2]?.text, "Path reference (folder): /tmp/demo");
+});
+
+test("formatComposerPillDisplay, offset mapping, solid-block cursor snapping, and atomic display backspace work seamlessly", () => {
+  const attachments = [
+    { kind: "image", metadata: { id: "1", mimeType: "image/jpeg", fileName: "a.jpg" } },
+    { kind: "image", metadata: { id: "2", mimeType: "image/jpeg", fileName: "b.jpg" } },
+  ];
+  const lookup = buildComposerPillLookup(buildAttachmentMentionItems(attachments, new Set()));
+
+  // 1. Pure-ASCII double spaces on bordered sides + 3 spaces between adjacent pills, round-tripping cleanly.
+  const canonical = "here @a.jpg @b.jpg end";
+  const pills = findPillRanges(canonical, lookup);
+  const formatted = formatComposerPillDisplay(canonical, pills);
+  assert.equal(formatted.displayText, "here  @a.jpg   @b.jpg  end");
+  assert.equal(formatted.pills.length, 2);
+  assert.equal(formatted.pills[0]!.blockStart, 5);
+  assert.equal(formatted.pills[0]!.blockEnd, 13);
+  assert.equal(formatted.pills[1]!.blockStart, 14);
+  assert.equal(formatted.pills[1]!.blockEnd, 22);
+  assert.equal(
+    stripComposerPillPadSpaces(formatted.displayText, findPillRanges(formatted.displayText, lookup)),
+    canonical,
+  );
+
+  // 2. Canonical <-> display offset round-trip on all outer positions.
+  for (const cPos of [0, 4, 5, 11, 12, 18, 19, canonical.length]) {
+    const dPos = mapCanonicalOffsetToDisplay(cPos, formatted);
+    assert.equal(mapDisplayOffsetToCanonical(dPos, formatted.padPositions), cPos);
+  }
+
+  // 3. Solid-block cursor snapping: direct taps snap to nearer outer border, directional moves jump over pill.
+  // Direct tap on left half of @a.jpg (pos 8 inside [5, 13]) from far away (pos 0) -> snaps to nearer blockStart (5).
+  assert.deepEqual(
+    snapNativeComposerSelection({
+      selection: { start: 8, end: 8 },
+      prevSelection: { start: 0, end: 0 },
+      pills: formatted.pills,
+    }),
+    { start: 5, end: 5, snapped: true },
+  );
+  // Stepping right from blockStart (5 -> 6) jumps over the whole pill to blockEnd (13).
+  assert.deepEqual(
+    snapNativeComposerSelection({
+      selection: { start: 6, end: 6 },
+      prevSelection: { start: 5, end: 5 },
+      pills: formatted.pills,
+    }),
+    { start: 13, end: 13, snapped: true },
+  );
+  // Direct tap on right half of @a.jpg (pos 11 inside [5, 13]) -> snaps to blockEnd (13).
+  assert.deepEqual(
+    snapNativeComposerSelection({
+      selection: { start: 11, end: 11 },
+      prevSelection: { start: 0, end: 0 },
+      pills: formatted.pills,
+    }),
+    { start: 13, end: 13, snapped: true },
+  );
+  // Stepping left from blockEnd (13 -> 12) jumps over the whole pill to blockStart (5).
+  assert.deepEqual(
+    snapNativeComposerSelection({
+      selection: { start: 12, end: 12 },
+      prevSelection: { start: 13, end: 13 },
+      pills: formatted.pills,
+    }),
+    { start: 5, end: 5, snapped: true },
+  );
+  // Range selection ending inside a pill expands to cover the entire pill block.
+  assert.deepEqual(
+    snapNativeComposerSelection({
+      selection: { start: 0, end: 9 },
+      prevSelection: null,
+      pills: formatted.pills,
+    }),
+    { start: 0, end: 13, snapped: true },
+  );
+
+  // 4. Atomic Backspace from blockEnd (deletes right pad) or trailing outer space deletes whole pill cleanly.
+  const singleCanon = "here @a.jpg and";
+  const singleFmt = formatComposerPillDisplay(singleCanon, findPillRanges(singleCanon, lookup));
+  // Display: "here  @a.jpg  and" (blockStart=5, start=6, end=12, blockEnd=13, outer space=13).
+  // Delete right pad (idx 12):
+  const delAtBlockEnd = computeNativeComposerDisplayBackspace({
+    prevDisplay: singleFmt.displayText,
+    nextDisplay: singleFmt.displayText.slice(0, 12) + singleFmt.displayText.slice(13),
+    prevPills: singleFmt.pills,
+    prevCursor: 13,
+  });
+  assert.deepEqual(delAtBlockEnd, { displayText: "here and", cursor: 5 });
+
+  // Delete from blockEnd even when extra spaces follow the pill ("here  @a.jpg   and").
+  const multiSpaceFmt = formatComposerPillDisplay(
+    "here @a.jpg  and",
+    findPillRanges("here @a.jpg  and", lookup),
+  );
+  assert.equal(multiSpaceFmt.displayText, "here  @a.jpg   and");
+  const delAtBlockEndMultiSpace = computeNativeComposerDisplayBackspace({
+    prevDisplay: multiSpaceFmt.displayText,
+    nextDisplay: "here  @a.jpg  and",
+    prevPills: multiSpaceFmt.pills,
+    prevCursor: multiSpaceFmt.pills[0]!.blockEnd,
+  });
+  assert.deepEqual(delAtBlockEndMultiSpace, { displayText: "here  and", cursor: 5 });
+  // Whereas deleting the 3rd space from after all spaces leaves the pill intact.
+  assert.equal(
+    computeNativeComposerDisplayBackspace({
+      prevDisplay: multiSpaceFmt.displayText,
+      nextDisplay: "here  @a.jpg  and",
+      prevPills: multiSpaceFmt.pills,
+      prevCursor: multiSpaceFmt.pills[0]!.blockEnd + 2,
+    }),
+    null,
+  );
+
+  // Delete outer space before pill from blockStart (idx 4):
+  const delBeforePill = computeNativeComposerDisplayBackspace({
+    prevDisplay: singleFmt.displayText,
+    nextDisplay: singleFmt.displayText.slice(0, 4) + singleFmt.displayText.slice(5),
+    prevPills: singleFmt.pills,
+  });
+  assert.deepEqual(delBeforePill, { displayText: "here@a.jpg  and", cursor: 4 });
+
+  // 5. Typing right at blockStart or blockEnd preserves exact post-edit cursor when pad spaces restore.
+  const typedRightRaw = "here  @a.jpg R and";
+  const typedRightRawPills = findPillRanges(typedRightRaw, lookup);
+  const typedRightRawCursor = inferPostEditCursor(singleFmt.displayText, typedRightRaw, 13);
+  assert.equal(typedRightRawCursor, 14);
+  const typedRightCanon = stripComposerPillPadSpaces(typedRightRaw, typedRightRawPills);
+  assert.equal(typedRightCanon, "here @a.jpg R and");
+  const typedRightCanonCursor = mapDisplayOffsetToCanonical(
+    typedRightRawCursor,
+    collectComposerPadPositions(typedRightRaw, typedRightRawPills),
+  );
+  assert.equal(typedRightCanonCursor, 13);
+  const typedRightNext = formatComposerPillDisplay(
+    typedRightCanon,
+    findPillRanges(typedRightCanon, lookup),
+  );
+  assert.equal(typedRightNext.displayText, "here  @a.jpg  R and");
+  assert.equal(mapCanonicalOffsetToDisplay(typedRightCanonCursor, typedRightNext), 15);
+  assert.equal(typedRightNext.displayText.slice(0, 15), "here  @a.jpg  R");
+
+  const typedLeftRaw = "here L @a.jpg  and";
+  const typedLeftRawPills = findPillRanges(typedLeftRaw, lookup);
+  const typedLeftRawCursor = inferPostEditCursor(singleFmt.displayText, typedLeftRaw, 5);
+  assert.equal(typedLeftRawCursor, 6);
+  const typedLeftCanon = stripComposerPillPadSpaces(typedLeftRaw, typedLeftRawPills);
+  assert.equal(typedLeftCanon, "here L @a.jpg and");
+  const typedLeftCanonCursor = mapDisplayOffsetToCanonical(
+    typedLeftRawCursor,
+    collectComposerPadPositions(typedLeftRaw, typedLeftRawPills),
+  );
+  const typedLeftNext = formatComposerPillDisplay(
+    typedLeftCanon,
+    findPillRanges(typedLeftCanon, lookup),
+  );
+  assert.equal(typedLeftNext.displayText, "here L  @a.jpg  and");
+  assert.equal(mapCanonicalOffsetToDisplay(typedLeftCanonCursor, typedLeftNext), 6);
+  assert.equal(typedLeftNext.displayText.slice(0, 6), "here L");
+
+  // 6. Adaptive compact overhang avoids overlapping glued punctuation like `@a.jpg,`.
+  const punctFrames = computeNativePillBoxFrames({
+    segments: [
+      { kind: "text", text: "see ", key: "l0-t0" },
+      { kind: "pill", text: "@a.jpg", key: "l0-p4" },
+    ],
+    segmentWidths: [30, 50],
+    overhangX: 4.5,
+    compactOverhangX: 2.5,
+    lineText: "see @a.jpg,",
+  });
+  assert.deepEqual(punctFrames, [{ key: "l0-p4", left: 25.5, width: 57 }]);
 });
 
 test("stepAndroidFontScaleCalibration converges in 1 step on PasteInput 14sp vs 15sp mismatch and stays bounded", () => {

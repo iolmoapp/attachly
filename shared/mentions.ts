@@ -1660,6 +1660,7 @@ export interface LinePillRow {
   ascender?: number;
   descender?: number;
   capHeight?: number;
+  lineText: string;
   segments: LinePillSegment[];
 }
 
@@ -1669,22 +1670,362 @@ export interface PillBoxFrame {
   width: number;
 }
 
+export interface ComposerDisplayPill {
+  start: number;
+  end: number;
+  canonicalStart: number;
+  canonicalEnd: number;
+  blockStart: number;
+  blockEnd: number;
+  hasLeftPad: boolean;
+  hasRightPad: boolean;
+  rawToken: string;
+  displayLabel: string;
+}
+
+export interface ComposerPillDisplay {
+  displayText: string;
+  pills: readonly ComposerDisplayPill[];
+  padPositions: readonly number[];
+}
+
 /**
- * Maps measured segment widths onto symmetric pill box `{ left, width }` frames with exact
- * horizontal overhang (`overhangX`) and optional right-edge clamp inside the clip bleed area.
+ * Formats canonical composer text for native mobile EditText by inserting a pure-ASCII pad space
+ * (`0x20`) on each pill side that already borders an ASCII space. Using pure ASCII avoids Android
+ * fallback-font line-height inflation while giving Mac-like outer breathing room around pills.
+ */
+export function formatComposerPillDisplay(
+  canonicalText: string,
+  pills: readonly Pick<PillRange, "start" | "end" | "rawToken" | "displayLabel">[],
+): ComposerPillDisplay {
+  const canonical = stripNativePillSpaces(canonicalText);
+  if (!canonical || pills.length === 0) {
+    return { displayText: canonical, pills: [], padPositions: [] };
+  }
+
+  let out = "";
+  let cursor = 0;
+  const padPositions: number[] = [];
+  const displayPills: ComposerDisplayPill[] = [];
+
+  for (const pill of pills) {
+    if (pill.start < cursor || pill.end > canonical.length) continue;
+    if (pill.start > cursor) {
+      out += canonical.slice(cursor, pill.start);
+    }
+    const hasLeftPad = pill.start > 0 && canonical[pill.start - 1] === " ";
+    if (hasLeftPad) {
+      padPositions.push(out.length);
+      out += " ";
+    }
+    const displayStart = out.length;
+    out += canonical.slice(pill.start, pill.end);
+    const displayEnd = out.length;
+    const hasRightPad = pill.end < canonical.length && canonical[pill.end] === " ";
+    if (hasRightPad) {
+      padPositions.push(out.length);
+      out += " ";
+    }
+    displayPills.push({
+      start: displayStart,
+      end: displayEnd,
+      canonicalStart: pill.start,
+      canonicalEnd: pill.end,
+      blockStart: hasLeftPad ? displayStart - 1 : displayStart,
+      blockEnd: hasRightPad ? displayEnd + 1 : displayEnd,
+      hasLeftPad,
+      hasRightPad,
+      rawToken: pill.rawToken,
+      displayLabel: pill.displayLabel,
+    });
+    cursor = pill.end;
+  }
+
+  if (cursor < canonical.length) {
+    out += canonical.slice(cursor);
+  }
+  return { displayText: out, pills: displayPills, padPositions };
+}
+
+/** Maps a canonical string offset onto the corresponding offset in `displayText`. */
+export function mapCanonicalOffsetToDisplay(
+  canonicalOffset: number,
+  display: Pick<ComposerPillDisplay, "displayText" | "pills" | "padPositions">,
+): number {
+  const offset = Math.max(0, canonicalOffset);
+  for (const pill of display.pills) {
+    if (offset < pill.canonicalStart) break;
+    if (offset === pill.canonicalStart) {
+      return pill.blockStart;
+    }
+    if (offset < pill.canonicalEnd) {
+      return pill.start + (offset - pill.canonicalStart);
+    }
+    if (offset === pill.canonicalEnd) {
+      return pill.blockEnd;
+    }
+  }
+  // Offset is strictly outside every pill: add every pad space whose canonical position is <= offset.
+  let shift = 0;
+  for (let i = 0; i < display.padPositions.length; i += 1) {
+    const canonicalInsertPos = display.padPositions[i]! - i;
+    if (canonicalInsertPos <= offset) {
+      shift += 1;
+    } else {
+      break;
+    }
+  }
+  return Math.max(0, Math.min(display.displayText.length, offset + shift));
+}
+
+function countLessThan(sorted: readonly number[], target: number): number {
+  let count = 0;
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (sorted[i]! < target) count += 1;
+    else break;
+  }
+  return count;
+}
+
+/** Maps a `displayText` offset back onto canonical coordinates. */
+export function mapDisplayOffsetToCanonical(
+  displayOffset: number,
+  padPositions: readonly number[],
+): number {
+  const clamped = Math.max(0, displayOffset);
+  return Math.max(0, clamped - countLessThan(padPositions, clamped));
+}
+
+/**
+ * Returns the sorted display indices of extra ASCII pad spaces currently present next to pills.
+ */
+export function collectComposerPadPositions(
+  displayText: string,
+  pills: readonly Pick<PillRange, "start" | "end">[],
+): number[] {
+  const normalized = stripNativePillSpaces(displayText);
+  if (!normalized || pills.length === 0) return [];
+
+  const removeIndices = new Set<number>();
+  for (const pill of pills) {
+    if (
+      pill.start >= 2 &&
+      normalized[pill.start - 1] === " " &&
+      normalized[pill.start - 2] === " " &&
+      !removeIndices.has(pill.start - 2)
+    ) {
+      removeIndices.add(pill.start - 1);
+    }
+    if (
+      pill.end + 1 < normalized.length &&
+      normalized[pill.end] === " " &&
+      normalized[pill.end + 1] === " " &&
+      !removeIndices.has(pill.end + 1)
+    ) {
+      removeIndices.add(pill.end);
+    }
+  }
+  return Array.from(removeIndices).sort((a, b) => a - b);
+}
+
+/**
+ * Collapses the extra ASCII pad spaces immediately bordering known pills in a native composer
+ * display string back into canonical single ASCII spaces.
+ */
+export function stripComposerPillPadSpaces(
+  displayText: string,
+  pills: readonly Pick<PillRange, "start" | "end">[],
+): string {
+  const normalized = stripNativePillSpaces(displayText);
+  if (!normalized || pills.length === 0) return normalized;
+
+  const padPositions = collectComposerPadPositions(normalized, pills);
+  if (padPositions.length === 0) return normalized;
+  const removeIndices = new Set(padPositions);
+
+  let out = "";
+  for (let i = 0; i < normalized.length; i += 1) {
+    if (!removeIndices.has(i)) out += normalized[i]!;
+  }
+  return out;
+}
+
+/** Infers the post-edit caret offset in `nextText` from a single text change diff. */
+export function inferPostEditCursor(
+  prevText: string,
+  nextText: string,
+  fallbackCursor: number,
+): number {
+  if (prevText === nextText) {
+    return Math.max(0, Math.min(fallbackCursor, nextText.length));
+  }
+  let prefix = 0;
+  const minLen = Math.min(prevText.length, nextText.length);
+  while (prefix < minLen && prevText.charCodeAt(prefix) === nextText.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    prevText.charCodeAt(prevText.length - 1 - suffix) ===
+      nextText.charCodeAt(nextText.length - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  return nextText.length - suffix;
+}
+
+/**
+ * Enforces solid-block atomic pill selection on native mobile: the caret can never land inside a
+ * pill (or its inner pad spaces), jumping across the pill on directional movement and snapping to
+ * the nearer outer edge on direct taps, while range selections expand to cover whole pills.
+ */
+export function snapNativeComposerSelection(input: {
+  selection: { start: number; end: number };
+  prevSelection?: { start: number; end: number } | null;
+  pills: readonly Pick<ComposerDisplayPill, "blockStart" | "blockEnd">[];
+}): { start: number; end: number; snapped: boolean } {
+  const { selection, prevSelection, pills } = input;
+  if (pills.length === 0) {
+    return { start: selection.start, end: selection.end, snapped: false };
+  }
+
+  if (selection.start === selection.end) {
+    const pos = selection.start;
+    for (const pill of pills) {
+      if (pill.blockStart < pos && pos < pill.blockEnd) {
+        let target: number;
+        const prevPos =
+          prevSelection && prevSelection.start === prevSelection.end ? prevSelection.start : null;
+        // Directional scrub / arrow stepping enters from the immediate opposite edge (within 2 chars);
+        // direct finger taps from elsewhere snap to whichever outer edge is closer to the tap.
+        const steppedLeftFromRightEdge =
+          prevPos !== null && prevPos >= pill.blockEnd && prevPos - pos <= 2;
+        const steppedRightFromLeftEdge =
+          prevPos !== null && prevPos <= pill.blockStart && pos - prevPos <= 2;
+        if (steppedLeftFromRightEdge) {
+          target = pill.blockStart;
+        } else if (steppedRightFromLeftEdge) {
+          target = pill.blockEnd;
+        } else {
+          target = pos - pill.blockStart < pill.blockEnd - pos ? pill.blockStart : pill.blockEnd;
+        }
+        return { start: target, end: target, snapped: target !== pos };
+      }
+    }
+    return { start: pos, end: pos, snapped: false };
+  }
+
+  let nextStart = Math.min(selection.start, selection.end);
+  let nextEnd = Math.max(selection.start, selection.end);
+  for (const pill of pills) {
+    if (pill.blockStart < nextStart && nextStart < pill.blockEnd) {
+      nextStart = pill.blockStart;
+    }
+    if (pill.blockStart < nextEnd && nextEnd < pill.blockEnd) {
+      nextEnd = pill.blockEnd;
+    }
+  }
+  const snapped = nextStart !== selection.start || nextEnd !== selection.end;
+  return { start: nextStart, end: nextEnd, snapped };
+}
+
+/**
+ * Handles single-character Backspace diffs directly on formatted native composer display text so
+ * deleting from a pill's right edge or trailing space removes the whole pill atomically, and
+ * backspacing the space right before a pill removes the outer + pad space cleanly together.
+ */
+export function computeNativeComposerDisplayBackspace(input: {
+  prevDisplay: string;
+  nextDisplay: string;
+  prevPills: readonly ComposerDisplayPill[];
+  prevCursor?: number | null;
+}): { displayText: string; cursor: number } | null {
+  const { prevDisplay, nextDisplay, prevPills, prevCursor } = input;
+  if (prevPills.length === 0 || nextDisplay.length !== prevDisplay.length - 1) {
+    return null;
+  }
+
+  let delIdx: number;
+  if (
+    typeof prevCursor === "number" &&
+    prevCursor >= 1 &&
+    prevCursor <= prevDisplay.length &&
+    prevDisplay.slice(0, prevCursor - 1) + prevDisplay.slice(prevCursor) === nextDisplay
+  ) {
+    delIdx = prevCursor - 1;
+  } else {
+    delIdx = 0;
+    while (delIdx < nextDisplay.length && prevDisplay[delIdx] === nextDisplay[delIdx]) {
+      delIdx += 1;
+    }
+    if (prevDisplay.slice(delIdx + 1) !== nextDisplay.slice(delIdx)) {
+      return null;
+    }
+  }
+
+  for (const pill of prevPills) {
+    // 1. Deleted a char inside the pill, its right pad space, or the outer trailing space after it.
+    const deletedTrailingOuterSpace =
+      pill.hasRightPad && delIdx === pill.blockEnd && prevDisplay[delIdx] === " ";
+    const deletedRightPadOrInterior = delIdx >= pill.start && delIdx < pill.blockEnd;
+    const deletedUnpaddedTrailingSpace =
+      !pill.hasRightPad && delIdx === pill.end && prevDisplay[delIdx] === " ";
+
+    if (deletedRightPadOrInterior || deletedTrailingOuterSpace || deletedUnpaddedTrailingSpace) {
+      const removeStart = pill.blockStart;
+      let removeEnd = pill.blockEnd;
+      if (deletedTrailingOuterSpace || deletedUnpaddedTrailingSpace) {
+        removeEnd = delIdx + 1;
+      } else if (pill.hasRightPad && prevDisplay[pill.blockEnd] === " ") {
+        // Also collapse the outer trailing space when pressing Backspace flush at blockEnd
+        // so deleting a pill between two words leaves one clean space instead of two.
+        removeEnd = pill.blockEnd + 1;
+      }
+      const next = prevDisplay.slice(0, removeStart) + prevDisplay.slice(removeEnd);
+      return { displayText: next, cursor: removeStart };
+    }
+
+    // 2. Cursor was at blockStart (`here | [@pill]`) and deleted the canonical space before the pill
+    //    (common-prefix diff of deleting either of two adjacent spaces lands on `pill.blockStart`).
+    if (
+      pill.hasLeftPad &&
+      (delIdx === pill.blockStart || delIdx === pill.blockStart - 1) &&
+      prevDisplay[delIdx] === " "
+    ) {
+      const cutStart = pill.blockStart - 1;
+      const next = prevDisplay.slice(0, cutStart) + prevDisplay.slice(pill.start);
+      return { displayText: next, cursor: cutStart };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Maps measured segment widths onto symmetric pill box `{ left, width }` frames with adaptive
+ * horizontal overhang (`overhangX` when bordered by whitespace/line edges, `compactOverhangX`
+ * when glued directly to punctuation or adjacent characters).
  */
 export function computeNativePillBoxFrames(input: {
   segments: readonly LinePillSegment[];
   segmentWidths: readonly (number | undefined)[];
   overhangX: number;
+  compactOverhangX?: number;
+  lineText?: string;
   minLeft?: number;
   maxRight?: number;
 }): PillBoxFrame[] {
-  const { segments, segmentWidths, overhangX, minLeft, maxRight } = input;
+  const { segments, segmentWidths, overhangX, compactOverhangX, lineText, minLeft, maxRight } = input;
+  const tightOverhang =
+    typeof compactOverhangX === "number" && Number.isFinite(compactOverhangX)
+      ? compactOverhangX
+      : overhangX;
   const hasMinLeft = typeof minLeft === "number" && Number.isFinite(minLeft);
   const hasMaxRight = typeof maxRight === "number" && Number.isFinite(maxRight);
   const frames: PillBoxFrame[] = [];
   let cursorX = 0;
+  let charOffset = 0;
 
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i]!;
@@ -1693,8 +2034,15 @@ export function computeNativePillBoxFrames(input: {
       return [];
     }
     if (seg.kind === "pill" && w > 0) {
-      const rawLeft = cursorX - overhangX;
-      const rawRight = cursorX + w + overhangX;
+      const charBefore = charOffset > 0 && lineText ? lineText[charOffset - 1] : "";
+      const charAfter =
+        lineText && charOffset + seg.text.length < lineText.length
+          ? lineText[charOffset + seg.text.length]
+          : "";
+      const leftPad = !charBefore || /\s/.test(charBefore) ? overhangX : tightOverhang;
+      const rightPad = !charAfter || /\s/.test(charAfter) ? overhangX : tightOverhang;
+      const rawLeft = cursorX - leftPad;
+      const rawRight = cursorX + w + rightPad;
       const left = hasMinLeft ? Math.max(minLeft, rawLeft) : rawLeft;
       const right = hasMaxRight ? Math.min(maxRight, rawRight) : rawRight;
       frames.push({
@@ -1704,6 +2052,7 @@ export function computeNativePillBoxFrames(input: {
       });
     }
     cursorX += w;
+    charOffset += seg.text.length;
   }
   return frames;
 }
@@ -2217,6 +2566,7 @@ export function mapPillsToMeasuredLines(
         ...(typeof line.capHeight === "number" && Number.isFinite(line.capHeight)
           ? { capHeight: line.capHeight }
           : {}),
+        lineText,
         segments,
       });
     }

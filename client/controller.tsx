@@ -1200,10 +1200,22 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
 
     const clampedCursor = Math.min(cursorIndex, userInput.length);
     const isShown = show && !recall.isShowing(userInput);
-    const activeMention = useMemo(
+    const rawActiveMention = useMemo(
       () => (isShown ? findActiveAtMention(userInput, clampedCursor) : null),
       [clampedCursor, isShown, userInput],
     );
+    // On native mobile, tapping the outer right edge of an already-placed solid pill places the
+    // caret at pill.end without reopening autocomplete or un-pillifying the block.
+    const activeMention = useMemo(() => {
+      if (!rawActiveMention) return null;
+      if (Platform.OS !== "web") {
+        const token = userInput.slice(rawActiveMention.start, rawActiveMention.end);
+        if (placedPillsRef.current.has(`${rawActiveMention.start}:${token}`)) {
+          return null;
+        }
+      }
+      return rawActiveMention;
+    }, [placedPillsRef, rawActiveMention, userInput]);
 
     const rawAttachments = anchorCtx?.rawAttachments ?? extractComposerAttachments(children);
     useEffect(() => {
@@ -1583,6 +1595,7 @@ function createWrappers(origJsx: JsxFn, origJsxs: JsxFn) {
         pillLookup: editorCtx.pillLookup,
         activeMention: editorCtx.activeMention,
         lastInsertedPillEndRef: editorCtx.lastInsertedPillEndRef,
+        placedPillsRef: editorCtx.placedPillsRef,
         textSource: editorCtx.textSource,
       }),
     });

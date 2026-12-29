@@ -26,7 +26,9 @@ import {
   type ViewStyle,
 } from "react-native";
 import {
+  collectComposerPadPositions,
   computeAndroidExtendedPaddingTop,
+  computeNativeComposerDisplayBackspace,
   computeNativePillBackspaceEdit,
   computeNativePillBoxFrames,
   computeNativePillRowMetrics,
@@ -34,11 +36,19 @@ import {
   createInitialAndroidFontScaleCalibration,
   detectThemeModeFromForeground,
   findPillRanges,
+  formatComposerPillDisplay,
+  inferPostEditCursor,
+  mapCanonicalOffsetToDisplay,
+  mapDisplayOffsetToCanonical,
   mapPillsToMeasuredLines,
+  resolveEditingActiveMention,
+  snapNativeComposerSelection,
   stepAndroidFontScaleCalibration,
+  stripComposerPillPadSpaces,
   stripNativePillSpaces,
   stripQuotesFromKnownPills,
   type AndroidFontScaleCalibrationState,
+  type ComposerPillDisplay,
   type LinePillRow,
   type MeasuredTextLine,
   type MentionRange,
@@ -78,6 +88,7 @@ export interface NativeComposerInputProps {
   pillLookup: ReadonlyMap<string, PillDescriptor>;
   activeMention: MentionRange | null;
   lastInsertedPillEndRef: { current: number | null };
+  placedPillsRef?: { current: Set<string> };
   textSource?: NativeComposerTextSource | null;
 }
 
@@ -98,9 +109,18 @@ const CLIP_BLEED_Y = 6;
 // and last-line pill borders never get sliced flat at the preview clip edge.
 const MESSAGE_TOP_CLEARANCE = 4;
 const MESSAGE_BOTTOM_CLEARANCE = 4;
-// Symmetric horizontal overhang (1dp border + 2.5dp inner padding) staying inside CLIP_BLEED_X and
-// leaving clear breathing room inside a normal ASCII space between adjacent words and pills.
-const PILL_OVERHANG_X = 3.5;
+// Mac-like horizontal pill overhang (1dp border + 3.5dp inner padding) paired with widened ASCII
+// boundary spaces so ~1 full space of clear gap remains outside both pill borders.
+const PILL_OVERHANG_X = 4.5;
+// Compact overhang when a pill is glued directly to punctuation or a non-space character.
+const PILL_COMPACT_OVERHANG_X = 2.5;
+// Pure-ASCII letterSpacing widening for boundary spaces in sent messages (zero fallback-font drift,
+// keeps copy-paste canonical single spaces). Measured via `width("x" + gap + "x") - width("xx")` so
+// Android & iOS measure the exact interior inter-glyph advance (never trimming leading edge spacing).
+const SENT_GAP_SPACE_STYLE: TextStyle = { letterSpacing: 4 };
+const SENT_ADJ_GAP_SPACE_STYLE: TextStyle = { letterSpacing: 8 };
+const GAP_MEASURE_ANCHOR_PAIR = "xx";
+const GAP_MEASURE_ANCHOR_SIDE = "x";
 const IS_ANDROID = Platform.OS === "android";
 
 // Session-scoped Android font-scale calibration shared across composers for the same typography.
@@ -235,6 +255,75 @@ function buildSpacerFontSignature(
   ].join("|");
 }
 
+interface RulerRun {
+  segIndex: number;
+  text: string;
+  gapKind: "none" | "single" | "adjacent";
+  cacheKey: string;
+}
+
+function buildRulerRuns(
+  segments: LinePillRow["segments"],
+  fontSig: string,
+  wideSentSpaces: boolean,
+): RulerRun[] {
+  const runs: RulerRun[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (!wideSentSpaces || seg.kind !== "text") {
+      runs.push({
+        segIndex: i,
+        text: seg.text,
+        gapKind: "none",
+        cacheKey: `${fontSig}\u001F${seg.text}`,
+      });
+      continue;
+    }
+
+    const prevIsPill = i > 0 && segments[i - 1]!.kind === "pill";
+    const nextIsPill = i + 1 < segments.length && segments[i + 1]!.kind === "pill";
+    if (prevIsPill && nextIsPill && seg.text === " ") {
+      runs.push({
+        segIndex: i,
+        text: " ",
+        gapKind: "adjacent",
+        cacheKey: `${fontSig}\u001Fg2\u001F `,
+      });
+      continue;
+    }
+
+    let remaining = seg.text;
+    if (prevIsPill && remaining.startsWith(" ")) {
+      runs.push({
+        segIndex: i,
+        text: " ",
+        gapKind: "single",
+        cacheKey: `${fontSig}\u001Fg1\u001F `,
+      });
+      remaining = remaining.slice(1);
+    }
+    const hasTrailingGap = nextIsPill && remaining.endsWith(" ");
+    const middle = hasTrailingGap ? remaining.slice(0, -1) : remaining;
+    if (middle.length > 0) {
+      runs.push({
+        segIndex: i,
+        text: middle,
+        gapKind: "none",
+        cacheKey: `${fontSig}\u001F${middle}`,
+      });
+    }
+    if (hasTrailingGap) {
+      runs.push({
+        segIndex: i,
+        text: " ",
+        gapKind: "single",
+        cacheKey: `${fontSig}\u001Fg1\u001F `,
+      });
+    }
+  }
+  return runs;
+}
+
 interface NativeMeasuredPillRowProps {
   row: LinePillRow;
   leftOffset: number;
@@ -244,13 +333,14 @@ interface NativeMeasuredPillRowProps {
   palette: { fill: string; border: string };
   allowFontScaling?: boolean;
   maxFontSizeMultiplier?: number | null;
+  wideSentSpaces?: boolean;
   minLeft?: number;
   maxRight?: number;
 }
 
 /**
  * Measures only the segments up to the last pill on a line (ignoring trailing text so typing after
- * a pill triggers zero re-layout) and caches per-segment widths keyed by typography + text.
+ * a pill triggers zero re-layout) and caches per-run widths keyed by typography + text.
  */
 function NativeMeasuredPillRow({
   row,
@@ -261,6 +351,7 @@ function NativeMeasuredPillRow({
   palette,
   allowFontScaling,
   maxFontSizeMultiplier,
+  wideSentSpaces = false,
   minLeft,
   maxRight,
 }: NativeMeasuredPillRowProps) {
@@ -271,23 +362,50 @@ function NativeMeasuredPillRow({
   const [, setMeasureTick] = useState(0);
   const lastStableFramesRef = useRef<readonly PillBoxFrame[]>([]);
 
-  const segmentKeys = useMemo(
-    () => row.segments.map((seg) => `${fontSig}\u001F${seg.text}`),
-    [fontSig, row.segments],
+  const rulerRuns = useMemo(
+    () => buildRulerRuns(row.segments, fontSig, wideSentSpaces),
+    [fontSig, row.segments, wideSentSpaces],
   );
 
-  const widths: Array<number | undefined> = segmentKeys.map((k) => readCachedSegmentWidth(k));
-  const missingIndices: number[] = [];
-  for (let i = 0; i < widths.length; i += 1) {
-    if (widths[i] === undefined) missingIndices.push(i);
+  const anchorKey = wideSentSpaces ? `${fontSig}\u001Fanchor\u001F${GAP_MEASURE_ANCHOR_PAIR}` : null;
+  const anchorWidth = anchorKey ? readCachedSegmentWidth(anchorKey) : 0;
+
+  const missingRuns: RulerRun[] = [];
+  const seenMissing = new Set<string>();
+  const needsAnchor =
+    wideSentSpaces &&
+    anchorKey !== null &&
+    anchorWidth === undefined &&
+    rulerRuns.some((r) => r.gapKind !== "none");
+  const segmentWidths = new Array<number | undefined>(row.segments.length).fill(0);
+  let hasMissing = needsAnchor;
+
+  for (const run of rulerRuns) {
+    const cached = readCachedSegmentWidth(run.cacheKey);
+    if (cached === undefined || (run.gapKind !== "none" && anchorWidth === undefined)) {
+      hasMissing = true;
+      segmentWidths[run.segIndex] = undefined;
+      if (cached === undefined && !seenMissing.has(run.cacheKey)) {
+        seenMissing.add(run.cacheKey);
+        missingRuns.push(run);
+      }
+    } else if (segmentWidths[run.segIndex] !== undefined) {
+      const effectiveWidth =
+        run.gapKind !== "none" && anchorWidth !== undefined
+          ? Math.max(0, cached - anchorWidth)
+          : cached;
+      segmentWidths[run.segIndex] = segmentWidths[run.segIndex]! + effectiveWidth;
+    }
   }
 
   let frames: readonly PillBoxFrame[];
-  if (missingIndices.length === 0) {
+  if (!hasMissing) {
     frames = computeNativePillBoxFrames({
       segments: row.segments,
-      segmentWidths: widths,
+      segmentWidths,
       overhangX: PILL_OVERHANG_X,
+      compactOverhangX: PILL_COMPACT_OVERHANG_X,
+      lineText: row.lineText,
       minLeft,
       maxRight,
     });
@@ -309,7 +427,7 @@ function NativeMeasuredPillRow({
 
   return (
     <>
-      {missingIndices.length > 0 ? (
+      {missingRuns.length > 0 || needsAnchor ? (
         <View
           pointerEvents="none"
           accessible={false}
@@ -324,19 +442,47 @@ function NativeMeasuredPillRow({
             opacity: 0,
           }}
         >
-          {missingIndices.map((idx) => {
-            const seg = row.segments[idx]!;
-            const cacheKey = segmentKeys[idx]!;
+          {needsAnchor && anchorKey ? (
+            <Text
+              key={anchorKey}
+              accessible={false}
+              allowFontScaling={allowFontScaling}
+              maxFontSizeMultiplier={maxFontSizeMultiplier}
+              style={spacerTextStyle}
+              onLayout={(event) => handleSegmentLayout(anchorKey, event)}
+            >
+              {GAP_MEASURE_ANCHOR_PAIR}
+            </Text>
+          ) : null}
+          {missingRuns.map((run) => {
+            if (run.gapKind !== "none") {
+              const gapStyle =
+                run.gapKind === "adjacent" ? SENT_ADJ_GAP_SPACE_STYLE : SENT_GAP_SPACE_STYLE;
+              return (
+                <Text
+                  key={run.cacheKey}
+                  accessible={false}
+                  allowFontScaling={allowFontScaling}
+                  maxFontSizeMultiplier={maxFontSizeMultiplier}
+                  style={spacerTextStyle}
+                  onLayout={(event) => handleSegmentLayout(run.cacheKey, event)}
+                >
+                  {GAP_MEASURE_ANCHOR_SIDE}
+                  <Text style={gapStyle}>{run.text}</Text>
+                  {GAP_MEASURE_ANCHOR_SIDE}
+                </Text>
+              );
+            }
             return (
               <Text
-                key={`${idx}:${cacheKey}`}
+                key={run.cacheKey}
                 accessible={false}
                 allowFontScaling={allowFontScaling}
                 maxFontSizeMultiplier={maxFontSizeMultiplier}
                 style={spacerTextStyle}
-                onLayout={(event) => handleSegmentLayout(cacheKey, event)}
+                onLayout={(event) => handleSegmentLayout(run.cacheKey, event)}
               >
-                {seg.text}
+                {run.text}
               </Text>
             );
           })}
@@ -449,7 +595,7 @@ function areMeasuredLinesEqual(
 /**
  * Native iOS & Android composer wrapper that keeps Paseo's real PasteInput/TextInput on top
  * (preserving Gboard/iOS IME, paste, cursor, and selection) while drawing rounded bordered
- * neutral-grey pill `<View>`s aligned 1:1 with `EditText`'s `highQuality` line layout.
+ * Mac-spaced neutral-grey pill `<View>`s and enforcing solid-block atomic pill cursor behavior.
  */
 export const AttachlyNativeComposerInput = forwardRef<
   EditingTextInputHandleLike,
@@ -461,6 +607,7 @@ export const AttachlyNativeComposerInput = forwardRef<
     pillLookup,
     activeMention,
     lastInsertedPillEndRef,
+    placedPillsRef,
     textSource,
     onChangeText,
     onSelectionChange,
@@ -473,7 +620,21 @@ export const AttachlyNativeComposerInput = forwardRef<
   } = props;
 
   const rawInitialValue = typeof rest.initialValue === "string" ? rest.initialValue : "";
-  const initialValue = stripNativePillSpaces(rawInitialValue);
+  const initialCanonical = useMemo(() => {
+    const normalized = stripNativePillSpaces(rawInitialValue);
+    if (!normalized || pillLookup.size === 0) return normalized;
+    return stripComposerPillPadSpaces(normalized, findPillRanges(normalized, pillLookup));
+  }, [pillLookup, rawInitialValue]);
+
+  const initialDisplayRef = useRef<ComposerPillDisplay | null>(null);
+  if (initialDisplayRef.current === null) {
+    const initialPills =
+      initialCanonical.length > 0 && pillLookup.size > 0
+        ? findPillRanges(initialCanonical, pillLookup, { activeMention })
+        : [];
+    initialDisplayRef.current = formatComposerPillDisplay(initialCanonical, initialPills);
+  }
+
   const multiline = rest.multiline !== false;
   const allowFontScaling =
     typeof rest.allowFontScaling === "boolean" ? rest.allowFontScaling : undefined;
@@ -483,11 +644,14 @@ export const AttachlyNativeComposerInput = forwardRef<
       : undefined;
 
   const innerRef = useRef<EditingTextInputHandleLike | null>(null);
-  const selectionRef = useRef<{ start: number; end: number }>({
-    start: initialValue.length,
-    end: initialValue.length,
+  const displaySelectionRef = useRef<{ start: number; end: number }>({
+    start: initialDisplayRef.current.displayText.length,
+    end: initialDisplayRef.current.displayText.length,
   });
-  const [localText, setLocalText] = useState<string>(initialValue);
+  const nativeDisplayTextRef = useRef<string>(initialDisplayRef.current.displayText);
+  const skipEchoTextRef = useRef<string | null>(null);
+
+  const [localText, setLocalText] = useState<string>(initialCanonical);
   const [scrollOffsetY, setScrollOffsetY] = useState<number>(0);
   const [inputHeight, setInputHeight] = useState<number>(0);
   const [inputBox, setInputBox] = useState<{ x: number; width: number }>({
@@ -496,8 +660,9 @@ export const AttachlyNativeComposerInput = forwardRef<
   });
   const [editContentHeight, setEditContentHeight] = useState<number>(0);
   const lastStableScaleRef = useRef<number>(1);
-  // Tracks pills already rendered on screen so tapping right after a pill still deletes it atomically.
-  const renderedPillKeysRef = useRef<Set<string>>(new Set());
+  // Tracks pills already rendered on screen so tapping a pill's edge keeps it solid & atomic.
+  const localRenderedPillKeysRef = useRef<Set<string>>(new Set());
+  const renderedPillKeysRef = placedPillsRef ?? localRenderedPillKeysRef;
   const [measuredSnapshot, setMeasuredSnapshot] = useState<{
     text: string;
     fontSize: number;
@@ -546,11 +711,36 @@ export const AttachlyNativeComposerInput = forwardRef<
     textSource ? textSource.getSnapshot : EMPTY_SNAPSHOT,
     textSource ? textSource.getSnapshot : EMPTY_SNAPSHOT,
   );
-  const rawLiveText = textSource ? syncedExternalText : localText;
-  const liveText = stripNativePillSpaces(rawLiveText);
+  const rawExternalText = textSource ? syncedExternalText : localText;
+  const liveText = stripNativePillSpaces(rawExternalText);
+
+  const canonicalPillRanges = useMemo(() => {
+    if (liveText.length === 0 || pillLookup.size === 0) return [];
+    const all = findPillRanges(liveText, pillLookup);
+    if (!activeMention) return all;
+    return all.filter(
+      (pill) =>
+        !(pill.start < activeMention.end && activeMention.start < pill.end) ||
+        renderedPillKeysRef.current.has(`${pill.start}:${pill.rawToken}`),
+    );
+  }, [activeMention, liveText, pillLookup, renderedPillKeysRef]);
+
+  renderedPillKeysRef.current.clear();
+  for (const pill of canonicalPillRanges) {
+    renderedPillKeysRef.current.add(`${pill.start}:${pill.rawToken}`);
+  }
+
+  const formattedDisplay = useMemo(
+    () => formatComposerPillDisplay(liveText, canonicalPillRanges),
+    [canonicalPillRanges, liveText],
+  );
+  const displayText = formattedDisplay.displayText;
+  const hasPills = formattedDisplay.pills.length > 0;
 
   const liveTextRef = useRef<string>(liveText);
   liveTextRef.current = liveText;
+  const formattedDisplayRef = useRef<ComposerPillDisplay>(formattedDisplay);
+  formattedDisplayRef.current = formattedDisplay;
   const pillLookupRef = useRef(pillLookup);
   pillLookupRef.current = pillLookup;
   const activeMentionRef = useRef(activeMention);
@@ -567,19 +757,33 @@ export const AttachlyNativeComposerInput = forwardRef<
   onLayoutRef.current = onLayout;
 
   useEffect(() => {
-    if (!textSource && initialValue !== liveTextRef.current) {
-      liveTextRef.current = initialValue;
-      setLocalText(initialValue);
+    if (!textSource && initialCanonical !== liveTextRef.current) {
+      liveTextRef.current = initialCanonical;
+      setLocalText(initialCanonical);
     }
-  }, [initialValue, textSource]);
+  }, [initialCanonical, textSource]);
 
-  // Heal any legacy EN/EM spaces left over in an open draft back to canonical ASCII spaces.
+  // Sync native EditText whenever display pad spaces change outside handleChangeText (e.g.
+  // cold-start hydration, synced Mac draft, or newly pillified token).
   useEffect(() => {
-    if (rawLiveText !== liveText) {
-      innerRef.current?.replaceText(liveText, selectionRef.current);
-      onChangeTextRef.current?.(liveText);
-    }
-  }, [liveText, rawLiveText]);
+    if (displayText === nativeDisplayTextRef.current) return;
+    const prevDisplay = nativeDisplayTextRef.current;
+    const prevPills =
+      pillLookupRef.current.size > 0 ? findPillRanges(prevDisplay, pillLookupRef.current) : [];
+    const prevPadPositions = collectComposerPadPositions(prevDisplay, prevPills);
+    const prevStripped = stripComposerPillPadSpaces(prevDisplay, prevPills);
+    if (prevStripped !== liveText) return;
+    const prevSel = displaySelectionRef.current;
+    const canonStart = mapDisplayOffsetToCanonical(prevSel.start, prevPadPositions);
+    const canonEnd = mapDisplayOffsetToCanonical(prevSel.end, prevPadPositions);
+    const nextStart = mapCanonicalOffsetToDisplay(canonStart, formattedDisplay);
+    const nextEnd = mapCanonicalOffsetToDisplay(canonEnd, formattedDisplay);
+    const nextSel = { start: nextStart, end: Math.max(nextStart, nextEnd) };
+    nativeDisplayTextRef.current = displayText;
+    skipEchoTextRef.current = displayText;
+    displaySelectionRef.current = nextSel;
+    innerRef.current?.replaceText(displayText, nextSel);
+  }, [displayText, formattedDisplay, liveText]);
 
   useEffect(() => {
     if (liveText.length === 0) {
@@ -587,23 +791,35 @@ export const AttachlyNativeComposerInput = forwardRef<
       if (scrollOffsetY !== 0) setScrollOffsetY(0);
       if (editContentHeight !== 0) setEditContentHeight(0);
     }
-  }, [editContentHeight, liveText.length, scrollOffsetY]);
+  }, [editContentHeight, liveText.length, renderedPillKeysRef, scrollOffsetY]);
 
   // Strip surrounding quotes from known `@"..."` attachment tokens (e.g. drafts synced from Mac)
   // so mobile pills render cleanly as `@file name.png` without visible quotes.
   useEffect(() => {
     if (pillLookup.size === 0 || !liveText.includes('@"')) return;
+    const curSel = displaySelectionRef.current;
+    const canonSel = {
+      start: mapDisplayOffsetToCanonical(curSel.start, formattedDisplayRef.current.padPositions),
+      end: mapDisplayOffsetToCanonical(curSel.end, formattedDisplayRef.current.padPositions),
+    };
     const normalized = stripQuotesFromKnownPills({
       text: liveText,
       lookup: pillLookup,
       activeMention,
-      selection: selectionRef.current,
+      selection: canonSel,
     });
     if (!normalized.changed) return;
+    const nextPills = findPillRanges(normalized.text, pillLookup, { activeMention });
+    const nextFormatted = formatComposerPillDisplay(normalized.text, nextPills);
+    const nextStart = mapCanonicalOffsetToDisplay(normalized.selection.start, nextFormatted);
+    const nextEnd = mapCanonicalOffsetToDisplay(normalized.selection.end, nextFormatted);
+    const nextDisplaySel = { start: nextStart, end: Math.max(nextStart, nextEnd) };
     liveTextRef.current = normalized.text;
-    selectionRef.current = normalized.selection;
+    nativeDisplayTextRef.current = nextFormatted.displayText;
+    skipEchoTextRef.current = nextFormatted.displayText;
+    displaySelectionRef.current = nextDisplaySel;
     if (!textSource) setLocalText(normalized.text);
-    innerRef.current?.replaceText(normalized.text, normalized.selection);
+    innerRef.current?.replaceText(nextFormatted.displayText, nextDisplaySel);
     onChangeTextRef.current?.(normalized.text);
   }, [activeMention, liveText, pillLookup, textSource]);
 
@@ -615,19 +831,44 @@ export const AttachlyNativeComposerInput = forwardRef<
       };
     }) => {
       const sel = event?.nativeEvent?.selection;
+      const curDisplay = formattedDisplayRef.current;
+      let effectiveDisplaySel = sel;
+
       if (sel && typeof sel.start === "number" && typeof sel.end === "number") {
-        selectionRef.current = { start: sel.start, end: sel.end };
-      }
-      if (typeof event?.nativeEvent?.text === "string") {
-        const cleaned = stripNativePillSpaces(event.nativeEvent.text);
-        if (cleaned !== event.nativeEvent.text) {
-          onSelectionChangeRef.current?.({
-            ...event,
-            nativeEvent: { ...event.nativeEvent, text: cleaned },
-          });
-          return;
+        const snapped = snapNativeComposerSelection({
+          selection: sel,
+          prevSelection: displaySelectionRef.current,
+          pills: curDisplay.pills,
+        });
+        effectiveDisplaySel = { start: snapped.start, end: snapped.end };
+        displaySelectionRef.current = effectiveDisplaySel;
+        if (snapped.snapped) {
+          innerRef.current?.setSelection(effectiveDisplaySel);
         }
       }
+
+      if (effectiveDisplaySel) {
+        const canonStart = mapDisplayOffsetToCanonical(
+          effectiveDisplaySel.start,
+          curDisplay.padPositions,
+        );
+        const canonEnd = mapDisplayOffsetToCanonical(
+          effectiveDisplaySel.end,
+          curDisplay.padPositions,
+        );
+        onSelectionChangeRef.current?.({
+          ...event,
+          nativeEvent: {
+            ...event.nativeEvent,
+            selection: { start: canonStart, end: Math.max(canonStart, canonEnd) },
+            ...(typeof event?.nativeEvent?.text === "string"
+              ? { text: liveTextRef.current }
+              : {}),
+          },
+        });
+        return;
+      }
+
       onSelectionChangeRef.current?.(event);
     },
     [],
@@ -639,29 +880,62 @@ export const AttachlyNativeComposerInput = forwardRef<
       focus: () => innerRef.current?.focus(),
       blur: () => innerRef.current?.blur(),
       isFocused: () => innerRef.current?.isFocused() ?? false,
-      getText: () => stripNativePillSpaces(innerRef.current?.getText() ?? liveTextRef.current),
+      getText: () => {
+        const raw = stripNativePillSpaces(innerRef.current?.getText() ?? nativeDisplayTextRef.current);
+        if (!raw || pillLookupRef.current.size === 0) return raw;
+        return stripComposerPillPadSpaces(raw, findPillRanges(raw, pillLookupRef.current));
+      },
       replaceText: (
         nextText: string,
         selection?: { start: number; end: number },
         options?: unknown,
       ) => {
-        const canonical = stripNativePillSpaces(nextText);
+        const normalized = stripNativePillSpaces(nextText);
+        const canonical =
+          normalized.length > 0 && pillLookupRef.current.size > 0
+            ? stripComposerPillPadSpaces(normalized, findPillRanges(normalized, pillLookupRef.current))
+            : normalized;
+        const nextPills =
+          canonical.length > 0 && pillLookupRef.current.size > 0
+            ? findPillRanges(canonical, pillLookupRef.current)
+            : [];
+        const nextFormatted = formatComposerPillDisplay(canonical, nextPills);
+        const mappedSelection = selection
+          ? {
+              start: mapCanonicalOffsetToDisplay(selection.start, nextFormatted),
+              end: mapCanonicalOffsetToDisplay(selection.end, nextFormatted),
+            }
+          : undefined;
         liveTextRef.current = canonical;
-        if (selection) selectionRef.current = selection;
+        nativeDisplayTextRef.current = nextFormatted.displayText;
+        skipEchoTextRef.current = nextFormatted.displayText;
+        if (mappedSelection) displaySelectionRef.current = mappedSelection;
         if (!textSource) setLocalText(canonical);
         if (canonical.length === 0) setScrollOffsetY(0);
         (
           innerRef.current?.replaceText as
             | ((text: string, sel?: { start: number; end: number }, opts?: unknown) => void)
             | undefined
-        )?.(canonical, selection, options);
+        )?.(nextFormatted.displayText, mappedSelection, options);
       },
       setSelection: (selection: { start: number; end: number }) => {
-        selectionRef.current = selection;
-        innerRef.current?.setSelection(selection);
+        const curDisplay = formattedDisplayRef.current;
+        const mapped = {
+          start: mapCanonicalOffsetToDisplay(selection.start, curDisplay),
+          end: mapCanonicalOffsetToDisplay(selection.end, curDisplay),
+        };
+        const snapped = snapNativeComposerSelection({
+          selection: mapped,
+          prevSelection: displaySelectionRef.current,
+          pills: curDisplay.pills,
+        });
+        displaySelectionRef.current = { start: snapped.start, end: snapped.end };
+        innerRef.current?.setSelection({ start: snapped.start, end: snapped.end });
       },
       reset: () => {
         liveTextRef.current = "";
+        nativeDisplayTextRef.current = "";
+        skipEchoTextRef.current = null;
         renderedPillKeysRef.current.clear();
         if (!textSource) setLocalText("");
         setScrollOffsetY(0);
@@ -671,17 +945,106 @@ export const AttachlyNativeComposerInput = forwardRef<
       },
       getNativeRef: () => innerRef.current?.getNativeRef() ?? null,
     }),
-    [lastInsertedPillEndRef, textSource],
+    [lastInsertedPillEndRef, renderedPillKeysRef, textSource],
   );
 
   const handleChangeText = useCallback(
     (rawNextText: string) => {
-      const nextText = stripNativePillSpaces(rawNextText);
-      const prevText = liveTextRef.current;
+      if (skipEchoTextRef.current !== null && rawNextText === skipEchoTextRef.current) {
+        skipEchoTextRef.current = null;
+        nativeDisplayTextRef.current = rawNextText;
+        return;
+      }
+      skipEchoTextRef.current = null;
 
-      if (pillLookupRef.current.size > 0 && nextText.length === prevText.length - 1) {
+      const prevDisplay = nativeDisplayTextRef.current;
+      const prevFormatted = formattedDisplayRef.current;
+      const nextRaw = stripNativePillSpaces(rawNextText);
+
+      // 1. Handle single-character Backspace directly on the padded display string for atomic
+      //    pill deletion and clean space removal immediately before a pill.
+      if (prevFormatted.pills.length > 0 && nextRaw.length === prevDisplay.length - 1) {
+        const curSel = displaySelectionRef.current;
+        const collapsedCursor = curSel.start === curSel.end ? curSel.start : null;
+        const displayEdit = computeNativeComposerDisplayBackspace({
+          prevDisplay,
+          nextDisplay: nextRaw,
+          prevPills: prevFormatted.pills,
+          prevCursor: collapsedCursor,
+        });
+        if (displayEdit) {
+          const editedPills =
+            pillLookupRef.current.size > 0
+              ? findPillRanges(displayEdit.displayText, pillLookupRef.current)
+              : [];
+          const canonical = stripComposerPillPadSpaces(displayEdit.displayText, editedPills);
+          const nextCanonicalPills =
+            canonical.length > 0 && pillLookupRef.current.size > 0
+              ? findPillRanges(canonical, pillLookupRef.current)
+              : [];
+          const editedPads = collectComposerPadPositions(displayEdit.displayText, editedPills);
+          const nextFormatted = formatComposerPillDisplay(canonical, nextCanonicalPills);
+          const canonCursor = mapDisplayOffsetToCanonical(displayEdit.cursor, editedPads);
+          const nextDisplayCursor = mapCanonicalOffsetToDisplay(canonCursor, nextFormatted);
+          liveTextRef.current = canonical;
+          nativeDisplayTextRef.current = nextFormatted.displayText;
+          skipEchoTextRef.current = nextFormatted.displayText;
+          displaySelectionRef.current = { start: nextDisplayCursor, end: nextDisplayCursor };
+          lastInsertedPillEndRef.current = null;
+          if (!textSource) setLocalText(canonical);
+          if (canonical.length === 0) setScrollOffsetY(0);
+          innerRef.current?.replaceText(nextFormatted.displayText, {
+            start: nextDisplayCursor,
+            end: nextDisplayCursor,
+          });
+          onChangeTextRef.current?.(canonical);
+          onSelectionChangeRef.current?.({
+            nativeEvent: {
+              selection: { start: canonCursor, end: canonCursor },
+              text: canonical,
+            },
+          });
+          return;
+        }
+      }
+
+      // 2. Fallback canonical atomic backspace when no display pads were active.
+      const prevCanonical = liveTextRef.current;
+      const rawActive = activeMentionRef.current
+        ? {
+            start: mapCanonicalOffsetToDisplay(activeMentionRef.current.start, prevFormatted),
+            end: mapCanonicalOffsetToDisplay(activeMentionRef.current.end, prevFormatted),
+            query: activeMentionRef.current.query,
+          }
+        : null;
+      const resolvedRawActive = resolveEditingActiveMention({
+        source: nextRaw,
+        activeMention: rawActive,
+        prevSource: prevDisplay,
+      });
+      const allRawPills =
+        pillLookupRef.current.size > 0 ? findPillRanges(nextRaw, pillLookupRef.current) : [];
+      const detectedRawPills = resolvedRawActive
+        ? allRawPills.filter((pill) => {
+            if (!(pill.start < resolvedRawActive.end && resolvedRawActive.start < pill.end)) {
+              return true;
+            }
+            const approxCanonStart = mapDisplayOffsetToCanonical(
+              pill.start,
+              prevFormatted.padPositions,
+            );
+            return renderedPillKeysRef.current.has(`${approxCanonStart}:${pill.rawToken}`);
+          })
+        : allRawPills;
+      const nextCanonical = stripComposerPillPadSpaces(nextRaw, detectedRawPills);
+
+      if (
+        prevFormatted.pills.length === 0 &&
+        pillLookupRef.current.size > 0 &&
+        nextCanonical.length === prevCanonical.length - 1
+      ) {
         const active = activeMentionRef.current;
-        const allPrevPills = findPillRanges(prevText, pillLookupRef.current);
+        const allPrevPills = findPillRanges(prevCanonical, pillLookupRef.current);
         const prevPills = allPrevPills.filter(
           (pill) =>
             !active ||
@@ -689,20 +1052,28 @@ export const AttachlyNativeComposerInput = forwardRef<
             renderedPillKeysRef.current.has(`${pill.start}:${pill.rawToken}`),
         );
         const deleted = computeNativePillBackspaceEdit({
-          prevText,
-          nextText,
+          prevText: prevCanonical,
+          nextText: nextCanonical,
           prevPills,
           justInsertedEnd: lastInsertedPillEndRef.current,
         });
         if (deleted) {
+          const remainingPills =
+            deleted.text.length > 0
+              ? findPillRanges(deleted.text, pillLookupRef.current)
+              : [];
+          const nextFormatted = formatComposerPillDisplay(deleted.text, remainingPills);
+          const nextDisplayCursor = mapCanonicalOffsetToDisplay(deleted.cursor, nextFormatted);
           liveTextRef.current = deleted.text;
-          selectionRef.current = { start: deleted.cursor, end: deleted.cursor };
+          nativeDisplayTextRef.current = nextFormatted.displayText;
+          skipEchoTextRef.current = nextFormatted.displayText;
+          displaySelectionRef.current = { start: nextDisplayCursor, end: nextDisplayCursor };
           lastInsertedPillEndRef.current = null;
           if (!textSource) setLocalText(deleted.text);
           if (deleted.text.length === 0) setScrollOffsetY(0);
-          innerRef.current?.replaceText(deleted.text, {
-            start: deleted.cursor,
-            end: deleted.cursor,
+          innerRef.current?.replaceText(nextFormatted.displayText, {
+            start: nextDisplayCursor,
+            end: nextDisplayCursor,
           });
           onChangeTextRef.current?.(deleted.text);
           onSelectionChangeRef.current?.({
@@ -715,13 +1086,61 @@ export const AttachlyNativeComposerInput = forwardRef<
         }
       }
 
-      liveTextRef.current = nextText;
+      // 3. Normal edit: update canonical text. If pad spaces changed (e.g. typing right at a
+      //    pill's outer edge), restore pad spaces synchronously using the exact diff-inferred
+      //    cursor so Gboard IME stays completely untouched during normal typing elsewhere.
+      const resolvedCanonActive = resolveEditingActiveMention({
+        source: nextCanonical,
+        activeMention: activeMentionRef.current,
+        prevSource: prevCanonical,
+      });
+      const allNextCanonicalPills =
+        nextCanonical.length > 0 && pillLookupRef.current.size > 0
+          ? findPillRanges(nextCanonical, pillLookupRef.current)
+          : [];
+      const nextCanonicalPills = resolvedCanonActive
+        ? allNextCanonicalPills.filter(
+            (pill) =>
+              !(pill.start < resolvedCanonActive.end && resolvedCanonActive.start < pill.end) ||
+              renderedPillKeysRef.current.has(`${pill.start}:${pill.rawToken}`),
+          )
+        : allNextCanonicalPills;
+      const nextFormatted = formatComposerPillDisplay(nextCanonical, nextCanonicalPills);
+      liveTextRef.current = nextCanonical;
       lastInsertedPillEndRef.current = null;
-      if (!textSource) setLocalText(nextText);
-      if (nextText.length === 0) setScrollOffsetY(0);
-      onChangeTextRef.current?.(nextText);
+      if (!textSource) setLocalText(nextCanonical);
+      if (nextCanonical.length === 0) setScrollOffsetY(0);
+
+      if (nextFormatted.displayText !== nextRaw) {
+        const rawCursor = inferPostEditCursor(
+          prevDisplay,
+          nextRaw,
+          displaySelectionRef.current.end,
+        );
+        const rawPads = collectComposerPadPositions(nextRaw, detectedRawPills);
+        const canonCursor = mapDisplayOffsetToCanonical(rawCursor, rawPads);
+        const nextDisplayCursor = mapCanonicalOffsetToDisplay(canonCursor, nextFormatted);
+        nativeDisplayTextRef.current = nextFormatted.displayText;
+        skipEchoTextRef.current = nextFormatted.displayText;
+        displaySelectionRef.current = { start: nextDisplayCursor, end: nextDisplayCursor };
+        innerRef.current?.replaceText(nextFormatted.displayText, {
+          start: nextDisplayCursor,
+          end: nextDisplayCursor,
+        });
+        onChangeTextRef.current?.(nextCanonical);
+        onSelectionChangeRef.current?.({
+          nativeEvent: {
+            selection: { start: canonCursor, end: canonCursor },
+            text: nextCanonical,
+          },
+        });
+        return;
+      }
+
+      nativeDisplayTextRef.current = nextRaw;
+      onChangeTextRef.current?.(nextCanonical);
     },
-    [lastInsertedPillEndRef, textSource],
+    [lastInsertedPillEndRef, renderedPillKeysRef, textSource],
   );
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<TextInputScrollEventData>) => {
@@ -800,7 +1219,8 @@ export const AttachlyNativeComposerInput = forwardRef<
       ? effectiveMeasureFontSize
       : baseTypographyInfo.baseFontSize;
 
-  const displayTextRef = useRef<string>("");
+  const displayTextRef = useRef<string>(displayText);
+  displayTextRef.current = displayText;
   const effectiveFontSizeRef = useRef<number>(effectiveMeasureFontSizeNum);
   effectiveFontSizeRef.current = effectiveMeasureFontSizeNum;
 
@@ -911,20 +1331,6 @@ export const AttachlyNativeComposerInput = forwardRef<
     style,
   ]);
 
-  const pillRanges = useMemo(
-    () =>
-      liveText.length > 0 && pillLookup.size > 0
-        ? findPillRanges(liveText, pillLookup, { activeMention })
-        : [],
-    [activeMention, liveText, pillLookup],
-  );
-  for (const pill of pillRanges) {
-    renderedPillKeysRef.current.add(`${pill.start}:${pill.rawToken}`);
-  }
-  const hasPills = pillRanges.length > 0;
-  const displayText = liveText;
-  displayTextRef.current = displayText;
-
   useEffect(() => {
     if (!hasPills && measuredLines.length > 0) {
       setMeasuredSnapshot({ text: "", fontSize: 0, lines: [] });
@@ -1023,15 +1429,18 @@ export const AttachlyNativeComposerInput = forwardRef<
   ]);
 
   const pillRows = useMemo(
-    () => (hasPills ? mapPillsToMeasuredLines(displayText, pillRanges, measuredLines) : []),
-    [displayText, hasPills, measuredLines, pillRanges],
+    () => (hasPills ? mapPillsToMeasuredLines(displayText, formattedDisplay.pills, measuredLines) : []),
+    [displayText, formattedDisplay.pills, hasPills, measuredLines],
   );
 
   // Render OrigType via origJsx so attachlyJsx never re-intercepts the wrapped input.
+  // Lock both PasteInputEditText and measureText to Android's native EditText `simple` break
+  // strategy so line wraps stay 1:1 across mount, focus, live edits, and replaceText.
   const nativeInputElement = origJsx(OrigType, {
     ...rest,
-    initialValue,
+    initialValue: initialDisplayRef.current.displayText,
     ...(androidIntrinsicHeight !== undefined ? { androidIntrinsicHeight } : {}),
+    ...(IS_ANDROID ? { textBreakStrategy: "simple" } : {}),
     ref: innerRef,
     style: adjustedInputStyle,
     onChangeText: handleChangeText,
@@ -1044,15 +1453,14 @@ export const AttachlyNativeComposerInput = forwardRef<
   return (
     <View style={wrapperStyle} onLayout={handleWrapperLayout}>
       {hasPills ? (
-        // ReactEditText / PasteInputEditText on Android defaults to BREAK_STRATEGY_HIGH_QUALITY;
-        // trailing pure-ASCII `\n ` forces StaticLayout on 1-line drafts with zero fallback-font drift.
+        // Trailing pure-ASCII `\n ` forces StaticLayout on 1-line drafts with zero fallback-font drift.
         <Text
           key={IS_ANDROID && !fontCalState.converged ? `cal-${fontCalState.attempts}` : "cal-ready"}
           accessible={false}
           pointerEvents="none"
           allowFontScaling={allowFontScaling}
           maxFontSizeMultiplier={maxFontSizeMultiplier}
-          textBreakStrategy={IS_ANDROID ? "highQuality" : undefined}
+          textBreakStrategy={IS_ANDROID ? "simple" : undefined}
           style={measureTextStyle}
           onTextLayout={handleMeasureTextLayout}
         >
@@ -1098,9 +1506,17 @@ export const AttachlyNativeComposerInput = forwardRef<
   );
 });
 
+type SentDisplayPart =
+  | { kind: "text"; text: string; key: string }
+  | { kind: "gap"; text: " "; key: string }
+  | { kind: "gap2"; text: " "; key: string }
+  | { kind: "pill"; text: string; key: string };
+
 /**
  * Native iOS & Android sent-message text wrapper that preserves native `<Text selectable>`
- * copy/selection on top while rendering rounded bordered pill `<View>`s behind each `@` mention.
+ * copy/selection on top while rendering Mac-spaced rounded bordered pill `<View>`s behind each
+ * `@` mention (using pure-ASCII `letterSpacing` on boundary spaces so copy stays single-spaced
+ * and line height stays uniform with zero fallback-font drift).
  */
 export function AttachlyNativeMessageText({
   OrigType,
@@ -1144,22 +1560,47 @@ export function AttachlyNativeMessageText({
     origOnTextLayoutRef.current?.(event);
   }, []);
 
-  const { displayText, displayPillRanges, displaySegments } = useMemo(() => {
+  const { displayText, displayPillRanges, displayParts } = useMemo(() => {
     let raw = "";
     const ranges: Array<{ start: number; end: number }> = [];
-    const mappedSegments = segments.map((seg, idx) => {
-      if (seg.kind === "text") {
-        const text = stripNativePillSpaces(seg.text);
+    const parts: SentDisplayPart[] = [];
+
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      if (seg.kind === "pill") {
+        const start = raw.length;
+        const text = seg.displayLabel;
         raw += text;
-        return { kind: "text" as const, text, key: `msg-txt-${idx}` };
+        ranges.push({ start, end: raw.length });
+        parts.push({ kind: "pill", text, key: `msg-pill-${seg.start}` });
+        continue;
       }
-      const start = raw.length;
-      const text = seg.displayLabel;
+
+      const text = stripNativePillSpaces(seg.text);
       raw += text;
-      ranges.push({ start, end: raw.length });
-      return { kind: "pill" as const, text, key: `msg-pill-${seg.start}` };
-    });
-    return { displayText: raw, displayPillRanges: ranges, displaySegments: mappedSegments };
+      const prevIsPill = i > 0 && segments[i - 1]!.kind === "pill";
+      const nextIsPill = i + 1 < segments.length && segments[i + 1]!.kind === "pill";
+
+      if (prevIsPill && nextIsPill && text === " ") {
+        parts.push({ kind: "gap2", text: " ", key: `msg-gap2-${i}` });
+        continue;
+      }
+
+      let remaining = text;
+      if (prevIsPill && remaining.startsWith(" ")) {
+        parts.push({ kind: "gap", text: " ", key: `msg-gapl-${i}` });
+        remaining = remaining.slice(1);
+      }
+      const hasTrailingGap = nextIsPill && remaining.endsWith(" ");
+      const middle = hasTrailingGap ? remaining.slice(0, -1) : remaining;
+      if (middle.length > 0) {
+        parts.push({ kind: "text", text: middle, key: `msg-txt-${i}` });
+      }
+      if (hasTrailingGap) {
+        parts.push({ kind: "gap", text: " ", key: `msg-gapr-${i}` });
+      }
+    }
+    return { displayText: raw, displayPillRanges: ranges, displayParts: parts };
   }, [segments]);
 
   const { spacerTextStyle, palette, pillTintStyle, paddingTop, paddingLeft } = useMemo(() => {
@@ -1188,12 +1629,17 @@ export function AttachlyNativeMessageText({
 
   const tintedChildren = useMemo(
     () =>
-      displaySegments.map((seg) =>
-        seg.kind === "text"
-          ? seg.text
-          : (origJsx(Text, { style: pillTintStyle, children: seg.text }, seg.key) as ReactNode),
-      ),
-    [displaySegments, origJsx, pillTintStyle],
+      displayParts.map((part) => {
+        if (part.kind === "text") return part.text;
+        if (part.kind === "gap") {
+          return origJsx(Text, { style: SENT_GAP_SPACE_STYLE, children: part.text }, part.key) as ReactNode;
+        }
+        if (part.kind === "gap2") {
+          return origJsx(Text, { style: SENT_ADJ_GAP_SPACE_STYLE, children: part.text }, part.key) as ReactNode;
+        }
+        return origJsx(Text, { style: pillTintStyle, children: part.text }, part.key) as ReactNode;
+      }),
+    [displayParts, origJsx, pillTintStyle],
   );
 
   const foregroundElement = origJsx(OrigType, {
@@ -1236,6 +1682,7 @@ export function AttachlyNativeMessageText({
                 palette={palette}
                 allowFontScaling={allowFontScaling}
                 maxFontSizeMultiplier={maxFontSizeMultiplier}
+                wideSentSpaces
                 maxRight={maxRight}
               />
             );
